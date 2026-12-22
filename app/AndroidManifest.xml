@@ -1,0 +1,155 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.hodegos" android:versionCode="35" android:versionName="0.35">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
+    <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+    <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
+    <!-- "Remember where I parked" (off until the user switches it on): lets the dash service read the phone's position
+         with no screen of the app visible. See DashService. The same permission serves an offline navigation the
+         user started. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_LOCATION" />
+    <!-- Downloading offline maps the user chose, with a progress notification (MapDownloadService). -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
+    <!-- "Wi-Fi only" for map downloads: is the connection metered, is there one at all. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <!-- Held while a file transfer or a navigation task is open on the link, during a try to connect and while the
+         parked spot is being saved; always with a time limit. Also while an offline navigation runs or a map
+         download is copied into place. -->
+    <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Internet: the forecast request and the city search of Open-Meteo (weather), the offline maps the user
+         downloads (from the store the app came from), and the phone's own place search; nothing else.
+         Approximate location: weather by "Phone's location". Precise location: "Remember where I parked", offline
+         navigation, and on Android 8 to 11 the scan for the dash while pairing. All optional at runtime. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <!-- Optional, asked for only from the "Remember where I parked" setting: the dash service stops while the scooter
+         is parked and Android starts it again at key on, in the background, where it gets a position only with this.
+         Used for nothing but the parked spot. -->
+    <uses-permission android:name="android.permission.ACCESS_BACKGROUND_LOCATION" />
+    <!-- Nothing here is required to install the app: a phone without GPS or without companion-device support still runs it. -->
+    <uses-feature android:name="android.hardware.location" android:required="false" />
+    <uses-feature android:name="android.hardware.location.gps" android:required="false" />
+    <uses-feature android:name="android.hardware.location.network" android:required="false" />
+    <!-- Asking for notification access with Android's own dialog (NotifyAccess); without it the settings page is used. -->
+    <uses-feature android:name="android.software.companion_device_setup" android:required="false" />
+    <!-- So Settings can list the apps with a launcher icon ("Choose apps") and Home can open Google Maps. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+    <!-- No backup of any kind: allowBackup off, and rules that exclude everything for the systems that read rules instead.
+         enableOnBackInvokedCallback off: the screens override onBackPressed (wizard steps, "Keep your changes?"). -->
+    <application android:name=".App" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:label="@string/app_name" android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+        android:allowBackup="false" android:fullBackupContent="@xml/backup_rules" android:dataExtractionRules="@xml/data_extraction_rules"
+        android:enableOnBackInvokedCallback="false">
+        <activity android:name=".HomeActivity" android:exported="true" android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|fontScale|density|locale|layoutDirection">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity android:name=".SetupWizardActivity" android:exported="false" android:screenOrientation="portrait" />
+        <activity android:name=".SettingsActivity" android:exported="false" android:screenOrientation="portrait" />
+        <activity android:name=".DashScreensActivity" android:exported="false" android:screenOrientation="portrait" />
+        <activity android:name=".ThemeEditorActivity" android:exported="false" android:screenOrientation="portrait" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".PhotoCropActivity" android:exported="false" android:screenOrientation="portrait" />
+        <activity android:name=".InfoActivity" android:exported="false" android:screenOrientation="portrait" />
+        <activity android:name=".ReportActivity" android:exported="false" android:screenOrientation="portrait" android:windowSoftInputMode="adjustResize" />
+        <activity android:name=".FindActivity" android:exported="false" android:screenOrientation="portrait" />
+        <activity android:name=".MapsActivity" android:exported="false" android:screenOrientation="portrait" android:launchMode="singleTop" />
+        <!-- Navigate is not exported: no other app can set its extras. -->
+        <activity android:name=".NavigateActivity" android:exported="false" android:screenOrientation="portrait" android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize|stateHidden"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|fontScale|density|locale|layoutDirection" />
+        <!-- The door for destinations from other apps: a geo: link or shared text. It shows nothing, reads two numbers and
+             a label (or words for the search box) out of what arrived (GeoUri.handover) and passes only those on to Navigate,
+             marked as coming from outside. Nothing starts until the user taps Start. No screenOrientation: see ImportActivity. -->
+        <activity android:name=".NavigateEntryActivity" android:exported="true" android:label="@string/app_name"
+            android:theme="@android:style/Theme.NoDisplay" android:noHistory="true">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:scheme="geo" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.SEND" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <data android:mimeType="text/plain" />
+            </intent-filter>
+        </activity>
+        <!-- Opening a shared design file (.hodegos) from a file manager or a messenger. Whatever arrives is checked
+             (DesignArchive) and the user is asked before anything is stored. Files handed over as content:// rarely
+             show their name in the address, so the plain "unknown file" type is accepted too. No screenOrientation
+             here: Android 8.0 ends an app whose translucent activity asks for a fixed orientation. -->
+        <activity android:name=".ImportActivity" android:exported="true" android:label="@string/import_label"
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" android:excludeFromRecents="true" android:taskAffinity="">
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:mimeType="application/octet-stream" />
+                <data android:mimeType="application/x-hodegos" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:mimeType="*/*" />
+                <data android:pathPattern=".*\\.hodegos" />
+                <data android:pathPattern=".*\\..*\\.hodegos" />
+                <data android:pathPattern=".*\\..*\\..*\\.hodegos" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.hodegos" />
+            </intent-filter>
+            <!-- the same without a type: some file managers send none -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="content" />
+                <data android:scheme="file" />
+                <data android:host="*" />
+                <data android:pathPattern=".*\\.hodegos" />
+                <data android:pathPattern=".*\\..*\\.hodegos" />
+                <data android:pathPattern=".*\\..*\\..*\\.hodegos" />
+                <data android:pathPattern=".*\\..*\\..*\\..*\\.hodegos" />
+            </intent-filter>
+        </activity>
+        <provider android:name=".ShareProvider" android:authorities="dev.hodegos.share" android:exported="false" android:grantUriPermissions="true" />
+        <!-- connectedDevice always; location is added at run time only while "Remember where I parked" is on or an
+             OpenStreetMap navigation is active or paused, and location is allowed. -->
+        <service android:name=".DashService" android:exported="false" android:foregroundServiceType="connectedDevice|location" />
+        <!-- Offline map downloads: runs only while files the user chose are being fetched. -->
+        <service android:name=".MapDownloadService" android:exported="false" android:foregroundServiceType="dataSync" />
+        <!-- Key on: the dash's Bluetooth link comes up and Hodegos connects, also when the app is not running. One of the
+             few broadcasts Android still delivers to a receiver declared here; only the system can send it. -->
+        <receiver android:name=".AclReceiver" android:exported="true">
+            <intent-filter>
+                <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
+            </intent-filter>
+        </receiver>
+        <!-- The inexact alarm behind the auto-connect timer (which stands still while the phone sleeps). The app's own alarm only. -->
+        <receiver android:name=".AutoAlarmReceiver" android:exported="false" />
+        <!-- "Stop" of the "Navigation paused" notification, also when the app is no longer running. The app's own notification only. -->
+        <receiver android:name=".NavStopReceiver" android:exported="false" />
+        <!-- Notification access: Google Maps' directions, and (only when switched on in Settings) calls, texts and chosen apps' notifications. -->
+        <service android:name=".NotificationRouter" android:exported="true" android:label="@string/app_name"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

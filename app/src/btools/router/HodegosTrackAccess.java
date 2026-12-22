@@ -1,0 +1,50 @@
+package btools.router;
+
+/**
+ * HODEGOS CODE, not part of BRouter. It lives in BRouter's package only because the turn hints of a computed
+ * track ({@link VoiceHint}) keep their fields package-private; this class reads them and nothing else, so
+ * the vendored sources under app/third_party/brouter stay unmodified. Used by dev.hodegos.route.BRouterRouter.
+ */
+public final class HodegosTrackAccess {
+    private HodegosTrackAccess() {}
+
+    /** BRouter's turn commands (VoiceHint's constants, which are package-private too). */
+    public static final int C = VoiceHint.C, TL = VoiceHint.TL, TSLL = VoiceHint.TSLL, TSHL = VoiceHint.TSHL, TR = VoiceHint.TR,
+            TSLR = VoiceHint.TSLR, TSHR = VoiceHint.TSHR, KL = VoiceHint.KL, KR = VoiceHint.KR, TLU = VoiceHint.TLU,
+            TRU = VoiceHint.TRU, OFFR = VoiceHint.OFFR, RNDB = VoiceHint.RNDB, RNLB = VoiceHint.RNLB, TU = VoiceHint.TU,
+            BL = VoiceHint.BL, EL = VoiceHint.EL, ER = VoiceHint.ER, END = VoiceHint.END;
+
+    /** Number of turn hints of the track; 0 when it has none. */
+    public static int hintCount(OsmTrack t) { return t == null || t.voiceHints == null || t.voiceHints.list == null ? 0 : t.voiceHints.list.size(); }
+
+    public static int command(OsmTrack t, int i) { return t.voiceHints.list.get(i).cmd; }
+
+    /** Index into t.nodes of the point the hint is for. */
+    public static int indexInTrack(OsmTrack t, int i) { return t.voiceHints.list.get(i).indexInTrack; }
+
+    /** Roundabout exit number; negative for a left-hand (clockwise) roundabout, 0 when not a roundabout. */
+    public static int roundaboutExit(OsmTrack t, int i) { return t.voiceHints.list.get(i).getExitNumber(); }
+
+    /** OSM tags of the way taken after the hint ("highway=motorway_link oneway=yes"), "" when unknown. */
+    public static String wayAfter(OsmTrack t, int i) { return tags(t.voiceHints.list.get(i).goodWay); }
+
+    /** OSM tags of the way before the hint, "" when unknown. */
+    public static String wayBefore(OsmTrack t, int i) { return tags(t.voiceHints.list.get(i).oldWay); }
+
+    /**
+     * True when the way arriving at track point i (from point i - 1) is a roundabout (junction=roundabout, as
+     * the profile classifies it). False for point 0 and for anything unknown.
+     */
+    public static boolean onRoundabout(OsmTrack t, int i) {
+        if (t == null || t.nodes == null || i <= 0 || i >= t.nodes.size()) return false;
+        MessageData m = t.nodes.get(i).message;
+        return m != null && m.isRoundabout();
+    }
+
+    /** OSM tags of the way arriving at track point i, "" when unknown. */
+    public static String wayAt(OsmTrack t, int i) {
+        return t == null || t.nodes == null || i < 0 || i >= t.nodes.size() ? "" : tags(t.nodes.get(i).message);
+    }
+
+    private static String tags(MessageData m) { return m == null || m.wayKeyValues == null ? "" : m.wayKeyValues; }
+}

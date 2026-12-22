@@ -1,0 +1,31 @@
+Notices for the code in this folder
+
+1. BRouter
+
+BRouter is under the MIT licence. Its text and copyright line are in the file
+LICENSE in this folder.
+
+2. cheap-ruler
+
+brouter-util/btools/util/CheapRuler.java is derived from mapbox/cheap-ruler
+(https://github.com/mapbox/cheap-ruler), which is under the ISC licence:
+
+Copyright (c) Mapbox
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH
+REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
+FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR ANY SPECIAL, DIRECT,
+INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE OR
+OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+PERFORMANCE OF THIS SOFTWARE.
+
+3. softSurfer / Dan Sunday
+
+brouter-core/btools/router/OsmNogoPolygon.java contains code with the copyright
+notices of softSurfer, Dan Sunday and Norbert Truchsess. The notices are kept in
+that file.
