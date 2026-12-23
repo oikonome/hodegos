@@ -7,8 +7,8 @@ import android.os.Bundle;
 /**
  * Knows whether one of Hodegos's screens is visible (started): the dash service keeps looking for the dash
  * every 30 s while the user is looking at the app, and backs off only when no screen is.
- * An OpenStreetMap navigation that runs without the dash service keeping its positions coming is paused two minutes after the last screen was
- * left, and a paused one goes on when the Navigate screen is opened from its "Navigation paused" notification.
+ * An OpenStreetMap navigation that runs without the dash service keeping its positions coming gets none once the last screen was
+ * left and is paused two minutes later, and a paused one goes on when the Navigate screen is opened from its "Navigation paused" notification.
  */
 public final class App extends Application implements Application.ActivityLifecycleCallbacks {
     /** Screens between onStart and onStop. Main thread only writes it. */
@@ -26,9 +26,13 @@ public final class App extends Application implements Application.ActivityLifecy
 
     @Override
     public void onActivityStarted(Activity a) {
+        try { Perms.forgetGranted(a); }         // back from the phone's settings, maybe
+        catch (RuntimeException e) { android.util.Log.w(DashService.TAG, "permissions: " + e.getClass().getSimpleName()); }
         if (started++ == 0) {
             try { DashService.screenShown(); }
             catch (RuntimeException e) { android.util.Log.w(DashService.TAG, "screen shown: " + e); }
+            try { Osm.screensShown(); }
+            catch (RuntimeException e) { android.util.Log.w(DashService.TAG, "screens shown: " + e.getClass().getSimpleName()); }
         }
     }
 

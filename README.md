@@ -18,8 +18,8 @@ app works with. It has been tested on one vehicle only; reports from other model
   (OpenStreetMap data), work without a signal, and reroute when you leave them. The map on the screen is drawn
   on the phone from the same maps.
 - **Calls and messages**: who is calling and the notifications you choose, on the dash.
-- **Parked spot**: remembers where the key was turned off, and shows it on the map with how far and which way
-  it is.
+- **Parked spot**: remembers where the key was turned off (or the dash disconnected), and shows it on the map with
+  how far and which way it is.
 
 ## Privacy
 
@@ -33,7 +33,7 @@ The app talks to your dash. What it contacts on the internet, and only when you 
 
 Routes are computed on the phone, and no map picture is fetched from anywhere. What each service learns is
 listed in the app under Settings > About > Privacy. Nothing is sent to the authors. A problem report is an
-e-mail you send yourself, and you see its full text first.
+e-mail you send yourself, and the app can show you every line first.
 
 ## Build
 
@@ -110,7 +110,7 @@ FOR A PARTICULAR PURPOSE.
 - Routing: BRouter by Arndt Brenschede and contributors (MIT license), with its lookup table and a routing
   profile derived from its car profile. It contains code derived from mapbox/cheap-ruler (ISC license) and code
   by softSurfer / Dan Sunday; their notices are in `app/third_party/brouter/NOTICE`.
-- Region outlines: Natural Earth (public domain).
+- Region outlines and where traffic keeps left: Natural Earth (public domain).
 - Weather and city search: Open-Meteo (CC BY 4.0), GeoNames.
 
 Contact: hodegos@oikonome.com

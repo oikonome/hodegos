@@ -13,6 +13,7 @@ import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
 import dev.hodegos.geo.Units;
+import dev.hodegos.route.AddFiles;
 import dev.hodegos.route.ChosenMaps;
 import dev.hodegos.route.Downloads;
 import dev.hodegos.route.Rd5;
@@ -60,6 +61,9 @@ public class MapsActivity extends Activity {
     private ProgressBar progressBar;
     private int shownState = -1, shownPending = -1;
 
+    /** The button that leads here for a missing map: a build without a store does not download any. */
+    static String getLabel(Context c) { return PackSource.get(c) == null ? "Add map files" : "Download the map"; }
+
     static Intent intent(Context c, Collection<String> tiles) {
         return new Intent(c, MapsActivity.class).putStringArrayListExtra(EXTRA_TILES, new ArrayList<>(tiles));
     }
@@ -69,13 +73,14 @@ public class MapsActivity extends Activity {
         super.onCreate(b);
         alive = true;
         root = Ui.screen(this, "Offline maps", true);
-        regions = RoutingFiles.regions(this);
+        regions = PackSource.offered(this, RoutingFiles.regions(this));
         if (b != null) {
             mode = b.getInt("mode", AROUND);
             radius = Math.max(0, Math.min(RADIUS_KM.length - 1, b.getInt("radius", DEFAULT_RADIUS)));
             stateCountry = b.getString("stateCountry");
             stateId = b.getString("stateId");
             countryId = b.getString("countryId");
+            quick = b.getBoolean("quick");
         } else {
             // a first guess: the country the phone is set to
             try {
@@ -85,24 +90,25 @@ public class MapsActivity extends Activity {
                     if (!regions.statesOf(iso3).isEmpty()) stateCountry = iso3;
                 }
             } catch (RuntimeException ignored) {}
-            // a phone set to a country the catalogue does not know: begin at the United States
+            // a phone set to a country without maps here: begin at the United States
             if (countryId == null && regions != null && regions.byId(Regions.DEFAULT_COUNTRY) != null) {
                 countryId = stateCountry = Regions.DEFAULT_COUNTRY;
             }
         }
-        readIntent(getIntent());
+        readIntent(getIntent(), b == null);
         render();
     }
 
     @Override
     protected void onNewIntent(Intent i) {
         super.onNewIntent(i);
-        readIntent(i);
+        setIntent(i);
+        readIntent(i, true);
         render();
     }
 
-    /** Files another screen asks for ("the map for this area is missing"): only names of tiles that exist are taken. */
-    private void readIntent(Intent i) {
+    /** Files another screen asks for ("the map for this area is missing"): only names of tiles that exist are taken. first = false: a rebuilt screen, whose choice was kept. */
+    private void readIntent(Intent i, boolean first) {
         wanted = new ArrayList<>();
         if (i == null) return;
         try {
@@ -110,7 +116,7 @@ public class MapsActivity extends Activity {
             if (ts != null && regions != null) for (String t : ts) {
                 if (t != null && Rd5.southWest(t) != null && regions.exists(t) && !wanted.contains(t) && wanted.size() < 64) wanted.add(t);
             }
-            if (i.getBooleanExtra(EXTRA_AROUND, false)) { mode = AROUND; radius = DEFAULT_RADIUS; quick = true; }
+            if (first && i.getBooleanExtra(EXTRA_AROUND, false)) { mode = AROUND; radius = DEFAULT_RADIUS; quick = true; }
         } catch (RuntimeException e) {
             wanted = new ArrayList<>();
         }
@@ -124,6 +130,7 @@ public class MapsActivity extends Activity {
         out.putString("stateCountry", stateCountry);
         out.putString("stateId", stateId);
         out.putString("countryId", countryId);
+        out.putBoolean("quick", quick);
     }
 
     @Override
@@ -131,9 +138,11 @@ public class MapsActivity extends Activity {
         super.onStart();
         started = true;
         MapDownloader.addListener(onDownload);
+        onAdded = this::render;
+        addScreen = onAdded;
         // a download cut short by a restart of the phone or the app goes on with what is still queued; one that stopped
-        // with an error (the reason is kept across restarts) waits for "Resume", and so does any on mobile data
-        // without "Wi-Fi only"
+        // because the app was in the background too. One that stopped with another error (the reason is kept across
+        // restarts) waits for "Resume", and so does any on mobile data without "Wi-Fi only"
         MapDownloader.resumeInterrupted(this);
         locate();
         render();
@@ -143,6 +152,7 @@ public class MapsActivity extends Activity {
     protected void onStop() {
         started = false;
         MapDownloader.removeListener(onDownload);
+        if (addScreen == onAdded) addScreen = null;
         super.onStop();
     }
 
@@ -201,7 +211,10 @@ public class MapsActivity extends Activity {
     /** The tiles of the current choice; empty when nothing is chosen yet (or the position is not known). */
     private List<String> selectedTiles() {
         if (regions == null) return new ArrayList<>();
-        if (mode == AROUND) return located ? regions.existing(Rd5.tilesForCircle(hereLat, hereLon, radiusMeters(radius))) : new ArrayList<>();
+        if (mode == AROUND) {
+            List<String> near = located ? regions.existing(Rd5.tilesForCircle(hereLat, hereLon, radiusMeters(radius))) : new ArrayList<>();
+            return regions.bytes(near) > 0 ? near : new ArrayList<>();      // none of them is on offer: "No map for this area."
+        }
         Regions.Region r = regions.byId(mode == STATE ? stateId : countryId);
         return r == null ? new ArrayList<>() : new ArrayList<>(r.tiles);
     }
@@ -264,8 +277,8 @@ public class MapsActivity extends Activity {
             LinearLayout card = Ui.card(this);
             card.addView(Ui.label(this, "For your route"));
             List<String> missing = Rd5.missing(RoutingFiles.segmentDir(this), wanted), need = Downloads.minus(missing, gone);
-            card.addView(Ui.text(this, need.isEmpty() && !missing.isEmpty() ? Downloads.MSG_GONE : Downloads.summary(need.size(), regions.bytes(need)), Ui.T_BODY, Ui.TEXT, false));
-            if (!need.isEmpty()) card.addView(Ui.primary(this, "Download", v -> download(ChosenMaps.EXTRA, "Maps for a route", wanted, true)), Ui.block(this, 8));
+            if (need.isEmpty()) card.addView(Ui.text(this, missing.isEmpty() ? Downloads.summary(0, 0) : Downloads.MSG_GONE, Ui.T_BODY, Ui.TEXT, false));
+            else sizeAndGo(card, need, settled, "", () -> download(ChosenMaps.EXTRA, "Maps for a route", wanted, true));
             root.addView(card, Ui.block(this, 12));
         }
 
@@ -275,8 +288,8 @@ public class MapsActivity extends Activity {
         String[] names = {"Around me", "State", "Country"};
         for (int i = 0; i < names.length; i++) {
             final int m = i;
-            TextView pill = Ui.pill(this, names[i], mode == i, v -> { mode = m; quick = false; note = ""; render(); });
-            pill.setPadding(Ui.dp(this, 8), Ui.dp(this, 6), Ui.dp(this, 8), Ui.dp(this, 6));
+            TextView pill = Ui.pill(this, names[i], mode == i, v -> { mode = m; quick = false; note = ""; render(); }, 8);      // a third of the row: "Around me" at 200 % needs the 8
+            pill.setPadding(Ui.dp(this, 4), Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
             if (i > 0) lp.leftMargin = Ui.dp(this, 6);
             tabs.addView(pill, lp);
@@ -290,32 +303,55 @@ public class MapsActivity extends Activity {
         if (!tiles.isEmpty()) {
             // (in the quick card above while that is shown)
             if (!(quick && mode == AROUND && st.state == MapDownloader.IDLE))
-                sizeAndGo(pick, tiles, settled, mode == AROUND ? "" : selectedName() + ": " + Downloads.size(regions.bytes(tiles)) + ". ");
+                sizeAndGo(pick, tiles, settled, mode == AROUND ? "" : selectedName() + ": " + Downloads.size(mapBytes(tiles)) + ". ", getSelected(tiles));
+            if (regions.partly(tiles)) pick.addView(Ui.text(this, "Only a part of this area is available.", Ui.T_SMALL, Ui.WARN, false), Ui.block(this, 4));
             pick.addView(Ui.toggle(this, "Wi-Fi only", MapDownloader.wifiOnly(this), (v, on) -> MapDownloader.setWifiOnly(this, on)), Ui.block(this, 4));
         } else if (mode == AROUND && located) {
             // a position, but no map covers it (open sea, the far north or south)
             pick.addView(Ui.text(this, "No map for this area.", Ui.T_SMALL, Ui.WARN, false), Ui.block(this, 10));
         }
+        // the packs do not hold every country yet
+        if (regions.world() == null) pick.addView(Ui.small(this, "Other countries are not available yet."), Ui.block(this, 8));
         root.addView(pick, Ui.block(this, 12));
 
         installed(have, gone, busy);
         root.addView(Ui.small(this, "Map data \u00A9 OpenStreetMap contributors. Routing by BRouter."), Ui.block(this, 14));
     }
 
+    /** The size of these maps with their street names, as they lie on the phone. */
+    private long mapBytes(Collection<String> tiles) { return regions.bytes(tiles) + PackSource.namesToDownload(this, tiles, null); }
+
+    /** What is sent to the phone for those of these tiles that are not there: their packs, always whole. */
+    private long traffic(Collection<String> tiles, Set<String> have) { return mapBytes(coming(tiles, have)); }
+
+    private Collection<String> coming(Collection<String> tiles, Set<String> have) { return PackSource.whole(this, Downloads.minus(tiles, have), null); }
+
+    /** The room that takes: the maps that come new, and for a while the store's copy of the biggest pack. */
+    private long room(Collection<String> tiles, Set<String> have) {
+        Collection<String> all = PackSource.whole(this, tiles, have);
+        return regions.bytesToDownload(all, have) + PackSource.namesToDownload(this, all, have) + PackSource.spare(this, all, have);
+    }
+
     /** What the choice costs and the button that gets it: "61 MB to download", the free space, Download. */
-    private void sizeAndGo(LinearLayout card, List<String> tiles, Set<String> settled, String lead) {
+    private void sizeAndGo(LinearLayout card, List<String> tiles, Set<String> settled, String lead, Runnable get) {
         int files = 0;
         for (String t : tiles) if (!settled.contains(t)) files++;
-        java.util.Collection<String> all = PackSource.whole(this, tiles, settled);
-        long bytes = regions.bytesToDownload(all, settled) + PackSource.namesToDownload(this, all, settled), free = RoutingFiles.freeBytes(this);
+        long bytes = traffic(tiles, settled), free = RoutingFiles.freeBytes(this);
         card.addView(Ui.text(this, lead + Downloads.summary(files, bytes), Ui.T_BODY, Ui.TEXT, false), Ui.block(this, 10));
-        boolean fits = Downloads.fits(bytes + PackSource.spare(this, all, settled), free);
+        String extra = Downloads.extraNote(tiles, coming(tiles, settled), this::mapBytes);
+        if (!extra.isEmpty()) card.addView(Ui.text(this, extra, Ui.T_SMALL, Ui.HINT, false));
+        boolean fits = Downloads.fits(room(tiles, settled), free);
         if (free != Long.MAX_VALUE) card.addView(Ui.text(this, Downloads.size(free) + " free on the phone" + (fits ? "" : ": not enough"),
                 Ui.T_SMALL, fits ? Ui.HINT : Ui.WARN, false));
-        final String name = selectedName();
-        android.widget.Button go = Ui.primary(this, files == 0 ? "Add to my maps" : "Download", v -> download(null, name, tiles, false));
+        android.widget.Button go = Ui.primary(this, files == 0 ? "Add to my maps" : "Download", v -> get.run());
         go.setEnabled(fits || files == 0);
         card.addView(go, Ui.block(this, 8));
+    }
+
+    /** Downloads the current choice, under the name it has now. */
+    private Runnable getSelected(List<String> tiles) {
+        final String name = selectedName();
+        return () -> download(null, name, tiles, false);
     }
 
     /**
@@ -327,7 +363,7 @@ public class MapsActivity extends Activity {
         if (mode != AROUND || tiles.isEmpty()) return;      // no position yet, or no map there: the card below says so
         LinearLayout card = Ui.card(this);
         card.addView(Ui.label(this, selectedName()));
-        sizeAndGo(card, tiles, settled, "");
+        sizeAndGo(card, tiles, settled, "", getSelected(tiles));
         root.addView(card, Ui.block(this, 8));
     }
 
@@ -346,7 +382,7 @@ public class MapsActivity extends Activity {
             card.addView(progressBar, Ui.block(this, 6));
         } else progressText = null;
         LinearLayout row = Ui.row(this);
-        if (stopped) row.addView(Ui.oneLine(Ui.primary(this, "Resume", v -> { MapDownloader.start(this); render(); })), Ui.share(this, false));
+        if (stopped) row.addView(Ui.oneLine(Ui.primary(this, "Resume", v -> resume())), Ui.share(this, false));
         // paused for Wi-Fi: the way on without it, after the usual question about the size
         if (st.state == MapDownloader.WAITING && MapDownloader.MSG_WIFI.equals(st.message))
             row.addView(Ui.oneLine(Ui.primary(this, "Use mobile data", v -> useMobileData())), Ui.share(this, false));
@@ -360,13 +396,20 @@ public class MapsActivity extends Activity {
         return Downloads.size(st.bytesDone) + " of " + Downloads.size(Math.max(st.bytesDone, st.bytesTotal));
     }
 
+    /** "Resume": over mobile data, which "Wi-Fi only" would have kept it from, only after the question about the size. */
+    private void resume() {
+        if (MapDownloader.metered(this) && !MapDownloader.wifiOnly(this)) { useMobileData(); return; }
+        MapDownloader.start(this);
+        render();
+    }
+
     /** "Use mobile data" on a download that waits for Wi-Fi: asks with what is left to fetch, then switches "Wi-Fi only" off. */
     private void useMobileData() {
         MapDownloader.Status st = MapDownloader.status(this);
         long left = Math.max(0, st.bytesTotal - st.bytesDone);
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
                 .setTitle(left > 0 ? "Download " + Downloads.size(left) + " on mobile data?" : "Download on mobile data?")
-                .setMessage("Your mobile data may be charged. This switches \"Wi-Fi only\" off.")
+                .setMessage("Your mobile data may be charged." + (MapDownloader.wifiOnly(this) ? " This switches \"Wi-Fi only\" off." : ""))
                 .setPositiveButton("Download", (d, w) -> {
                     MapDownloader.setWifiOnly(this, false);         // the waiting download looks again and goes on
                     MapDownloader.start(this);
@@ -386,8 +429,8 @@ public class MapsActivity extends Activity {
         LinearLayout row = Ui.row(this);
         for (int i = 0; i < RADIUS_KM.length; i++) {
             final int r = i;
-            TextView pill = Ui.pill(this, radiusLabel(i), radius == i, v -> { radius = r; quick = false; note = ""; render(); });
-            pill.setPadding(Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 6), Ui.dp(this, 6));
+            TextView pill = Ui.pill(this, radiusLabel(i), radius == i, v -> { radius = r; quick = false; note = ""; render(); }, 8);
+            pill.setPadding(Ui.dp(this, 4), Ui.dp(this, 6), Ui.dp(this, 4), Ui.dp(this, 6));
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1);
             if (i > 0) lp.leftMargin = Ui.dp(this, 6);
             row.addView(pill, lp);
@@ -430,7 +473,7 @@ public class MapsActivity extends Activity {
     /** A list to pick a region from; with sizes: "Texas · 99 MB". */
     private void choose(String title, List<Regions.Region> list, boolean sizes, Picked then) {
         String[] labels = new String[list.size()];
-        for (int i = 0; i < labels.length; i++) labels[i] = list.get(i).name + (sizes ? " \u00B7 " + Downloads.size(list.get(i).bytes) : "");
+        for (int i = 0; i < labels.length; i++) labels[i] = list.get(i).name + (sizes ? " \u00B7 " + Downloads.size(mapBytes(list.get(i).tiles)) : "");
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(title)
                 .setItems(labels, (d, which) -> { then.region(list.get(which)); note = ""; render(); })
                 .setNegativeButton("Cancel", null).show();
@@ -443,8 +486,7 @@ public class MapsActivity extends Activity {
         if (tiles.isEmpty()) return;
         Set<String> have = RoutingFiles.installedNames(this);
         have.addAll(MapDownloader.absent(this));        // in no pack: nothing to fetch, no room needed
-        java.util.Collection<String> all = PackSource.whole(this, tiles, have);
-        long bytes = regions.bytesToDownload(all, have) + PackSource.namesToDownload(this, all, have);
+        long bytes = traffic(tiles, have);
         boolean metered = MapDownloader.metered(this), wifiOnly = MapDownloader.wifiOnly(this);
         Runnable go = () -> {
             ChosenMaps chosen = RoutingFiles.chosen(this);
@@ -458,21 +500,32 @@ public class MapsActivity extends Activity {
             quick = false;
             render();
         };
-        if (!Downloads.fits(bytes + PackSource.spare(this, all, have), RoutingFiles.freeBytes(this))) { note = Downloads.MSG_FULL; render(); return; }
+        if (!Downloads.fits(room(tiles, have), RoutingFiles.freeBytes(this))) { note = Downloads.MSG_FULL; render(); return; }
         if (!Downloads.needsConfirm(bytes, metered, wifiOnly)) { go.run(); return; }
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Download " + Downloads.size(bytes) + "?")
                 .setMessage(metered && !wifiOnly ? "Your mobile data may be charged." : name + " is a large download.")
                 .setPositiveButton("Download", (d, w) -> go.run()).setNegativeButton("Cancel", null).show();
     }
 
-    private void update(ChosenMaps.Entry e) {
-        long bytes = regions.bytes(e.tiles) + PackSource.namesToDownload(this, e.tiles, null);
-        // files are replaced one at a time (the old one goes when the new one is complete): room for the biggest is enough
+    private void update(ChosenMaps.Entry e, String name) {
+        List<String> old = MapDownloader.outdated(this, e.tiles);
+        if (old.isEmpty()) { note = name + " is up to date."; render(); return; }
+        // what really comes, asked about: the whole packs of the maps to renew
+        List<String> all = new ArrayList<>(PackSource.whole(this, old, null));
+        long bytes = regions.bytes(all) + PackSource.namesToDownload(this, all, null);
+        // files are replaced one at a time (the old one goes when the new one is complete): room for the biggest is
+        // enough, and for those that come new
+        Set<String> have = RoutingFiles.installedNames(this);
+        // of a pack, only what is on the phone or chosen is renewed: a map the user deleted does not come back
+        Set<String> needed = RoutingFiles.chosen(this).needed();
+        List<String> renew = new ArrayList<>();
+        for (String t : all) if (have.contains(t) || needed.contains(t)) renew.add(t);
+        long room = regions.largestBytes(renew) + regions.bytesToDownload(renew, have) + PackSource.namesToDownload(this, renew, have) + PackSource.spare(this, all, null);
         boolean metered = MapDownloader.metered(this), wifiOnly = MapDownloader.wifiOnly(this);
-        Runnable go = () -> { MapDownloader.enqueue(this, e.tiles, true); note = ""; render(); };
-        if (!Downloads.fits(regions.largestBytes(e.tiles) + PackSource.spare(this, e.tiles, null), RoutingFiles.freeBytes(this))) { note = Downloads.MSG_FULL; render(); return; }
+        Runnable go = () -> { MapDownloader.enqueue(this, renew, true); note = ""; render(); };
+        if (!Downloads.fits(room, RoutingFiles.freeBytes(this))) { note = Downloads.MSG_FULL; render(); return; }
         if (!Downloads.needsConfirm(bytes, metered, wifiOnly)) { go.run(); return; }
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Update " + e.name + "?")
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Update " + name + "?")
                 .setMessage("Up to " + Downloads.size(bytes) + ". Unchanged maps are skipped."
                         + (metered && !wifiOnly ? " Your mobile data may be charged." : ""))
                 .setPositiveButton("Update", (d, w) -> go.run()).setNegativeButton("Cancel", null).show();
@@ -504,24 +557,27 @@ public class MapsActivity extends Activity {
             boolean complete = there + absent >= e.tiles.size();
             String sub = (complete ? "" : "Not finished \u00B7 ") + Downloads.size(bytes) + (there > 0 ? " \u00B7 " + date(oldest) : "")
                     + (absent > 0 ? " \u00B7 " + absent + " not available" : "") + (namesKnown && there > 0 ? " \u00B7 " + Downloads.namesMark(named, there) : "");
-            card.addView(Ui.text(this, e.name, Ui.T_BODY, Ui.TEXT, true), Ui.block(this, 12));
+            String name = chosen.shownName(e, MapsActivity::date, ms -> DateFormat.getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT).format(new Date(ms)));
+            card.addView(Ui.text(this, name, Ui.T_BODY, Ui.TEXT, true), Ui.block(this, 12));
             card.addView(Ui.text(this, sub, Ui.T_SMALL, complete ? Ui.DIM : Ui.WARN, false));
             // a note only: nothing is downloaded until Update is tapped
             // maps from the store's packs are as new as the app: the note comes when this version brought newer ones
             boolean packs = PackSource.get(this) != null;
             if (complete && there > 0 && (packs ? oldest < PackSource.date(this) : Downloads.updateDue(oldest, System.currentTimeMillis())))
                 card.addView(Ui.text(this, packs ? "This version of Hodegos has newer maps. Tap Update." : Downloads.MSG_UPDATE, Ui.T_SMALL, Ui.TEXT, false));
-            LinearLayout row = Ui.row(this);
-            TextView first = complete ? Ui.action(this, "Update", v -> update(e))
+            // at a large font size "Download the rest" fills the row: Delete goes under it
+            boolean under = !complete && packs && getResources().getConfiguration().fontScale >= 1.3f;
+            LinearLayout row = under ? Ui.column(this) : Ui.row(this);
+            TextView first = complete ? Ui.action(this, "Update", v -> update(e, name))
                     : Ui.action(this, "Download the rest", v -> download(e.id, e.name, new ArrayList<>(e.tiles), false));
-            TextView del = Ui.action(this, "Delete", v -> delete(e.id, e.name, chosen.onlyNeededBy(e.id)));
+            TextView del = Ui.action(this, "Delete", v -> delete(e.id, name, chosen.onlyNeededBy(e.id)));
             if (!packs) Ui.show(first, false);      // a build without a store has nothing to fetch
             first.setEnabled(!busy);
             del.setEnabled(!busy);
             first.setAlpha(busy ? 0.4f : 1f);
             del.setAlpha(busy ? 0.4f : 1f);
             row.addView(first, Ui.wrap(this, 0, 0));
-            row.addView(del, Ui.wrap(this, 8, 0));
+            row.addView(del, Ui.wrap(this, under ? 0 : 8, under ? 6 : 0));
             card.addView(row, Ui.block(this, 4));
         }
         List<String> orphans = chosen.orphans(have);
@@ -546,7 +602,19 @@ public class MapsActivity extends Activity {
      * user adds map files they have (routing files "&lt;tile&gt;.rd5", street names "&lt;tile&gt;.names").
      */
     private void renderOwnFiles() {
+        // the result of an add, also of one an earlier screen began
+        String added = started ? adds.takeNote() : null;
+        if (added != null) note = added;
+        boolean adding = adds.running();
         if (!note.isEmpty()) root.addView(Ui.text(this, note, Ui.T_SMALL, Ui.ACCENT_HI, false), Ui.block(this, 8));
+        // what the screen before this one found missing: the route's files, or (from setup) those around the phone
+        String lacking = Downloads.filesToAdd(Rd5.missing(RoutingFiles.segmentDir(this), !wanted.isEmpty() ? wanted : quick ? selectedTiles() : new ArrayList<>()));
+        if (!lacking.isEmpty()) {
+            LinearLayout need = Ui.card(this);
+            need.addView(Ui.label(this, wanted.isEmpty() ? selectedName() : "For your route"));
+            need.addView(Ui.text(this, lacking, Ui.T_BODY, Ui.TEXT, false), Ui.block(this, 6));
+            root.addView(need, Ui.block(this, 12));
+        }
         LinearLayout card = Ui.card(this);
         card.addView(Ui.label(this, "Add maps"));
         card.addView(Ui.text(this, "This build does not download maps. Add map files you have: routing files (.rd5) and street-name files (.names), named after their tile, like E5_N45.rd5.",
@@ -560,7 +628,11 @@ public class MapsActivity extends Activity {
         root.addView(Ui.small(this, "Map data \u00A9 OpenStreetMap contributors. Routing by BRouter."), Ui.block(this, 14));
     }
 
-    private boolean adding;
+    /** The add that is running or just ended: the app's, not this screen's, as its thread outlives the screen. */
+    private static final AddFiles adds = new AddFiles();
+    /** Draws the screen that is shown now, when an add ends. Main thread only. */
+    private static Runnable addScreen;
+    private Runnable onAdded;
 
     private void pickFiles() {
         try {
@@ -579,8 +651,7 @@ public class MapsActivity extends Activity {
         final List<android.net.Uri> uris = new ArrayList<>();
         if (data.getClipData() != null) for (int i = 0; i < data.getClipData().getItemCount(); i++) uris.add(data.getClipData().getItemAt(i).getUri());
         else if (data.getData() != null) uris.add(data.getData());
-        if (uris.isEmpty() || adding) return;
-        adding = true;
+        if (uris.isEmpty() || !adds.begin()) return;
         // what an add that the app did not live to finish left behind
         try {
             java.io.File[] old = RoutingFiles.segmentDir(this).listFiles();
@@ -590,39 +661,39 @@ public class MapsActivity extends Activity {
         render();
         final Context app = getApplicationContext();
         new Thread(() -> {
-            int ok = 0, bad = 0;
-            for (android.net.Uri u : uris) {
-                if (addFile(app, u)) ok++; else bad++;
-            }
-            final int added = ok, refused = bad;
-            ui.post(() -> {
-                adding = false;
-                note = (added == 0 ? "" : added == 1 ? "Added 1 map file. " : "Added " + added + " map files. ")
-                        + (refused == 0 ? "" : refused == 1 ? "1 file is not a map for Hodegos." : refused + " files are not maps for Hodegos.");
-                render();
-            });
+            List<AddFiles.Result> results = new ArrayList<>();
+            for (android.net.Uri u : uris) results.add(addFile(app, u));
+            adds.end(results);
+            // not this screen's handler: it may be closed by now
+            new Handler(Looper.getMainLooper()).post(() -> { if (addScreen != null) addScreen.run(); });
         }, "hodegos-maps-add").start();
     }
 
     private static final java.util.regex.Pattern MAP_FILE = java.util.regex.Pattern.compile("([EW]\\d{1,3}_[NS]\\d{1,2})\\.(rd5|names)");
 
-    /** Copy one picked file in, checked like a downloaded one. False for anything that is not a map file of a tile. */
-    private static boolean addFile(Context c, android.net.Uri u) {
+    /** Copy one picked file in, checked like a downloaded one. */
+    private static AddFiles.Result addFile(Context c, android.net.Uri u) {
         java.io.File part = null;
         try {
             String name = null;
-            try (android.database.Cursor q = c.getContentResolver().query(u, new String[] {android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
-                if (q != null && q.moveToFirst()) name = q.getString(0);
+            long size = 0;
+            try (android.database.Cursor q = c.getContentResolver().query(u, new String[] {android.provider.OpenableColumns.DISPLAY_NAME, android.provider.OpenableColumns.SIZE}, null, null, null)) {
+                if (q != null && q.moveToFirst()) {
+                    int n = q.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME), s = q.getColumnIndex(android.provider.OpenableColumns.SIZE);
+                    if (n >= 0) name = q.getString(n);
+                    if (s >= 0) size = q.getLong(s);        // 0 when it is not known
+                }
             }
             java.util.regex.Matcher m = name == null ? null : MAP_FILE.matcher(name);
-            if (m == null || !m.matches() || Rd5.southWest(m.group(1)) == null) return false;
+            if (m == null || !m.matches() || Rd5.southWest(m.group(1)) == null) return AddFiles.Result.NOT_A_MAP;
+            if (AddFiles.tooBig(size, RoutingFiles.freeBytes(c))) return AddFiles.Result.FULL;
             String tile = m.group(1);
             boolean names = "names".equals(m.group(2));
             java.io.File dest = names ? RoutingFiles.namesFile(c, tile) : RoutingFiles.tileFile(c, tile);
             dest.getParentFile().mkdirs();
             part = new java.io.File(dest.getPath() + ".adding");
             try (java.io.InputStream in = c.getContentResolver().openInputStream(u); java.io.FileOutputStream out = new java.io.FileOutputStream(part)) {
-                if (in == null) return false;
+                if (in == null) return AddFiles.Result.FAILED;
                 byte[] buf = new byte[1 << 16];
                 for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
             }
@@ -632,12 +703,14 @@ public class MapsActivity extends Activity {
                 java.io.File lookups = RoutingFiles.profile(c) == null ? null : new java.io.File(RoutingFiles.profileDir(c), RoutingFiles.LOOKUPS);
                 wrong = dev.hodegos.route.BRouterRouter.checkTile(part, lookups);
             }
-            if (wrong != null) return false;
-            if (!part.renameTo(dest) && !(dest.delete() && part.renameTo(dest))) return false;
+            if (wrong != null) return AddFiles.Result.NOT_A_MAP;
+            if (!part.renameTo(dest) && !(dest.delete() && part.renameTo(dest))) return AddFiles.Result.FAILED;
             part = null;
-            return true;
-        } catch (java.io.IOException | RuntimeException e) {
-            return false;
+            return AddFiles.Result.ADDED;
+        } catch (java.io.IOException e) {
+            return MapDownloader.full(c, e) ? AddFiles.Result.FULL : AddFiles.Result.FAILED;      // (the half-copied file is still there)
+        } catch (RuntimeException e) {
+            return AddFiles.Result.FAILED;
         } finally {
             if (part != null) part.delete();
         }

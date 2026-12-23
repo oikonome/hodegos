@@ -54,9 +54,9 @@ final class MapDownloader {
     private static final String TAG = DashService.TAG;
     private static final String QUEUE = "dl_queue", UPDATE = "dl_update", WIFI_ONLY = "dl_wifi_only", TAG_PREFIX = "dl_tag_", SIZE_PREFIX = "dl_size_",
             STOP_REASON = "dl_stop", BAD = "dl_bad", ABSENT = "dl_absent", NAMES_KEY = ".names",
-            NOT_BEFORE = "dl_not_before", NOT_BEFORE_MSG = "dl_not_before_msg";
+            NOT_BEFORE = "dl_not_before", NOT_BEFORE_MSG = "dl_not_before_msg", PACKS = "dl_packs";
     static final int IDLE = 0, RUNNING = 1, WAITING = 2, STOPPED = 3;
-    static final String MSG_VERSION = "These maps need a newer Hodegos.", MSG_WIFI = "Waiting for Wi-Fi";
+    static final String MSG_VERSION = "These maps need a newer Hodegos.", MSG_WIFI = Downloads.MSG_WIFI;
     /**
      * The wake lock lets itself go after this long; while a file is read it is taken again every
      * {@link #REWAKE_MS}. It does not count references, so taking it again drops the old timer and starts a
@@ -97,7 +97,9 @@ final class MapDownloader {
      * Packs this worker has fetched, copied and given back: a tile such a pack was asked for but did not hold
      * is not a reason to fetch the pack again. Only the worker thread uses it.
      */
-    private static final Set<String> emptied = new HashSet<>();
+    private static final Downloads.Fetched emptied = new Downloads.Fetched();
+    /** Queued tiles whose sizes are counted with the pack they arrive in (see {@link Downloads#arriveWith}). Guarded by LOCK. */
+    private static final Set<String> together = new HashSet<>();
     /** A pack is being fetched from the store right now. */
     private static boolean fetching;
     /** The pack being fetched is cancelled because it runs over a metered network with "Wi-Fi only" on. */
@@ -192,10 +194,14 @@ final class MapDownloader {
 
     private static long today() { return System.currentTimeMillis() / 86_400_000L; }
 
-    /** Tiles that no pack had: not asked for again for a while (see {@link Downloads#absent}). */
+    /**
+     * Tiles that are not in this version's packs, for as long as it is installed, and tiles a pack turned out not
+     * to have: those are not asked for again for a while (see {@link Downloads#absent}).
+     */
     static Set<String> absent(Context c) {
-        try { return Downloads.absent(Config.p(c).getString(ABSENT, ""), listed(c), today()); }
-        catch (RuntimeException e) { return new HashSet<>(); }
+        Set<String> out = new HashSet<>(PackSource.notShipped(c, RoutingFiles.regions(c)));
+        try { out.addAll(Downloads.absent(Config.p(c).getString(ABSENT, ""), listed(c), today())); } catch (RuntimeException ignored) {}
+        return out;
     }
 
     // ---------------------------------------------------------------- for the screens
@@ -204,11 +210,10 @@ final class MapDownloader {
         synchronized (LOCK) {
             load(c);
             Regions r = RoutingFiles.regions(c);
-            long rest = 0;
-            for (int i = 0; i < queue.size(); i++) {
-                long b = (r == null ? 0 : r.tileBytes(queue.get(i))) + PackSource.namesBytes(queue.get(i));
-                rest += i == 0 && curTotal > 0 && state == RUNNING ? curTotal : b;
-            }
+            List<String> more = Downloads.minus(queue, together);
+            boolean current = curTotal > 0 && state == RUNNING && !queue.isEmpty();
+            if (current) more.remove(queue.get(0));
+            long rest = (current ? curTotal : 0) + toCome(c, r, more);
             int st = state;
             String msg = message;
             if (state == IDLE && !queue.isEmpty()) {
@@ -218,6 +223,13 @@ final class MapDownloader {
             }
             return new Status(st, msg, filesDone, filesDone + queue.size(), doneBytes + curBytes, doneBytes + rest);
         }
+    }
+
+    /** Bytes still to come for these queued tiles (see {@link Downloads#toCome}). Call with LOCK held. */
+    private static long toCome(Context c, Regions r, List<String> tiles) {
+        long made = PackSource.date(c);
+        return Downloads.toCome(tiles, t -> !Downloads.upToDate(updates.contains(t), made, fileDate(RoutingFiles.tileFile(c, t)), PackSource.namesBytes(t) > 0,
+                fileDate(RoutingFiles.namesFile(c, t)), false), PackSource::packOf, PackSource::tilesOf, t -> PackSource.mapBytes(r, t));
     }
 
     private static String storedReason(Context c) {
@@ -257,16 +269,17 @@ final class MapDownloader {
     }
 
     /**
-     * When the screen opens: go on with a queue an earlier run of the app left, if it was only cut short. One
-     * that stopped for a reason waits for "Resume", and so does any when the connection is metered and
-     * "Wi-Fi only" is off (the user is not asked here, so nothing is spent). True when it started.
+     * When the screen opens: go on with a queue an earlier run of the app left, if it was only cut short, or one
+     * the store did not go on with while the app was in the background. One that stopped for another reason waits
+     * for "Resume", and so does any when the connection is metered and "Wi-Fi only" is off (the user is not asked here, so nothing is spent). True when it started.
      */
     static boolean resumeInterrupted(Context context) {
         Context c = context.getApplicationContext();
         boolean metered = metered(c), wifiOnly = wifiOnly(c);
         synchronized (LOCK) {
             load(c);
-            if (worker != null || state != IDLE || queue.isEmpty()) return false;
+            if (worker == null) sweepPacks(c);
+            if (worker != null || queue.isEmpty() || state != IDLE && !(state == STOPPED && Downloads.MSG_STORE_OPEN.equals(message))) return false;
             if (!Downloads.autoResume(storedReason(c), metered, wifiOnly)) return false;
         }
         start(c);
@@ -317,6 +330,7 @@ final class MapDownloader {
             dropped.addAll(queue);
             queue.clear();
             updates.clear();
+            together.clear();
             save(c);
             Config.p(c).edit().remove(STOP_REASON).remove(BAD).remove(NOT_BEFORE).remove(NOT_BEFORE_MSG).apply();
             state = IDLE;
@@ -324,7 +338,7 @@ final class MapDownloader {
             filesDone = 0;
             doneBytes = curBytes = curTotal = 0;
             // a worker that lives deletes the part files when it has let go of the one it writes
-            if (worker == null) sweep(c);
+            if (worker == null) { sweep(c); sweepPacks(c); }
             LOCK.notifyAll();
         }
         if (had) DashService.logLine("map download: cancelled");
@@ -341,13 +355,39 @@ final class MapDownloader {
         dropped.clear();
     }
 
+    /** Remember that a pack was asked of the store, or that it was given back. */
+    private static void notePack(Context c, String pack, boolean there) {
+        synchronized (LOCK) {
+            SharedPreferences p = Config.p(c);
+            p.edit().putString(PACKS, Downloads.packsNote(p.getString(PACKS, ""), pack, there)).apply();
+        }
+    }
+
+    /**
+     * Give back the store's copy of packs that no queued tile needs: left when the app was ended before it did so
+     * itself. Call with LOCK held, on the worker between two tiles or when there is no worker.
+     */
+    private static void sweepPacks(Context c) {
+        String stored = Config.p(c).getString(PACKS, "");
+        PackSource packs = stored.isEmpty() ? null : PackSource.get(c);
+        if (packs == null) return;
+        Set<String> needed = new HashSet<>();
+        for (String t : queue) needed.add(PackSource.packOf(t));
+        for (String pack : Downloads.packsLeft(stored, needed)) {
+            packs.remove(c, pack);
+            notePack(c, pack, false);
+        }
+    }
+
     /** Files that were just deleted are not fetched again by a queue that is waiting for "Resume". Not while a download runs. */
     static void dequeue(Context context, Collection<String> tiles) {
         Context c = context.getApplicationContext();
         synchronized (LOCK) {
             load(c);
             if (worker != null || tiles == null) return;
-            if (queue.removeAll(tiles) | updates.removeAll(tiles)) save(c);
+            Set<String> drop = Downloads.dropWith(queue, tiles, RoutingFiles.chosen(c).needed(), PackSource::packOf);
+            if (queue.removeAll(drop) | updates.removeAll(drop)) save(c);
+            sweepPacks(c);
             if (queue.isEmpty()) {
                 state = IDLE;
                 message = "";
@@ -445,6 +485,7 @@ final class MapDownloader {
                 int gen, seq;
                 synchronized (LOCK) {
                     sweep(c);
+                    sweepPacks(c);
                     if (queue.isEmpty()) break;
                     if (halt != null) { ended = halt; endedGen = generation; break; }
                     gen = generation;
@@ -459,10 +500,10 @@ final class MapDownloader {
                 // the gates: a network, and Wi-Fi when the user wants only that. Waiting holds no wake lock.
                 boolean up = networkUp(cm), meter = metered(c), storeWaits;
                 synchronized (LOCK) { if (!meter) packWifi = false; storeWaits = packWifi; }
-                boolean wifiWait = up && (Downloads.waitsForWifi(meter, wifiOnly(c)) || storeWaits);
-                if (!up || wifiWait) {
+                String waits = Downloads.waitsFor(up, Downloads.waitsForWifi(meter, wifiOnly(c)), storeWaits);
+                if (waits != null) {
                     release(wake);
-                    set(gen, WAITING, up ? MSG_WIFI : Downloads.MSG_NO_NETWORK);
+                    set(gen, WAITING, waits);
                     synchronized (LOCK) { if (generation == gen && netSeq == seq) LOCK.wait(registered ? 60_000 : 10_000); }
                     continue;
                 }
@@ -484,6 +525,7 @@ final class MapDownloader {
                     synchronized (LOCK) { wifi = pauseForWifi; pauseForWifi = false; }
                     if (stale(gen)) continue;
                     v = wifi ? Downloads.local(Downloads.Action.PAUSE, 0, MSG_WIFI)
+                            : e instanceof PackSource.StoreError ? Downloads.onStoreError(((PackSource.StoreError) e).code, e.getMessage(), networkUp(cm), App.screenVisible(), failures)
                             : full(c, e) ? Downloads.local(Downloads.Action.STOP, 0, Downloads.MSG_FULL) : Downloads.onIoError(networkUp(cm), failures);
                 } catch (RuntimeException e) {
                     Log.w(TAG, "map download: " + e.getClass().getSimpleName());
@@ -495,7 +537,9 @@ final class MapDownloader {
                     // done (or in no pack): next file
                     synchronized (LOCK) {
                         if (queue.remove(tile) | updates.remove(tile)) save(c);
+                        together.remove(tile);
                         if (v != null) {
+                            together.clear();       // not counted with this tile: each counts for itself
                             // remembered, so "Download the rest" does not ask for it again and again
                             SharedPreferences p = Config.p(c);
                             p.edit().putString(ABSENT, Downloads.absentWith(p.getString(ABSENT, ""), listed(c), today(), tile)).apply();
@@ -513,7 +557,7 @@ final class MapDownloader {
                 // a tile already in place (the verdict is about its names file) counts whole
                 File whole = RoutingFiles.tileFile(c, tile);
                 long partLength = RoutingFiles.partFile(c, tile).length(), got = partLength > 0 || !whole.isFile() ? partLength : whole.length();
-                synchronized (LOCK) { if (generation == gen) curBytes = got; }
+                synchronized (LOCK) { if (generation == gen) { curBytes = got; curTotal = 0; together.clear(); } }
                 if (v.action == Downloads.Action.PAUSE) continue;       // the gate above waits for the network
                 if (v.action == Downloads.Action.STOP || failures >= Downloads.MAX_RETRIES) {      // or RETRY, but this file had its tries
                     ended = v.message;
@@ -542,6 +586,7 @@ final class MapDownloader {
                 worker = null;
                 fetching = false;
                 emptied.clear();
+                together.clear();
                 halt = null;
                 packWifi = false;
                 pauseForWifi = false;
@@ -579,7 +624,8 @@ final class MapDownloader {
 
     /**
      * The whole of the wait before a next try kept in the settings, whatever wakes the lock meanwhile (a network
-     * change, more files queued). Only a cancel ends it (and forgets it). True when there was one.
+     * change, more files queued). Only a cancel ends it (and forgets it), or Android's end of the service's time (it is
+     * kept then, for the next "Resume"). True when there was one.
      */
     private static boolean waitNotBefore(Context c, int gen) throws InterruptedException {
         SharedPreferences p = Config.p(c);
@@ -593,8 +639,8 @@ final class MapDownloader {
         long until = android.os.SystemClock.elapsedRealtime() + left;
         boolean whole;
         synchronized (LOCK) {
-            for (long l; generation == gen && (l = until - android.os.SystemClock.elapsedRealtime()) > 0; ) LOCK.wait(l);
-            whole = generation == gen;
+            for (long l; generation == gen && halt == null && (l = until - android.os.SystemClock.elapsedRealtime()) > 0; ) LOCK.wait(l);
+            whole = generation == gen && halt == null;
         }
         if (whole) p.edit().remove(NOT_BEFORE).remove(NOT_BEFORE_MSG).apply();
         return true;
@@ -620,7 +666,7 @@ final class MapDownloader {
     }
 
     /** Did this write fail because the phone is full? */
-    private static boolean full(Context c, IOException e) {
+    static boolean full(Context c, IOException e) {
         String m = String.valueOf(e.getMessage());
         return m.contains("ENOSPC") || m.contains("No space") || RoutingFiles.freeBytes(c) < 1024 * 1024;
     }
@@ -637,32 +683,66 @@ final class MapDownloader {
             throws IOException, Stop, InterruptedException {
         // the maps carry the date they were made, not the day they were copied: "newer maps" is told by it
         final long made = PackSource.date(c);
-        File mine = RoutingFiles.tileFile(c, tile);
-        // came with an earlier tile's pack; or, for an update, is already this version's map
-        if (mine.isFile() && (!update || made > 0 && mine.lastModified() >= made)) {
-            Regions r = RoutingFiles.regions(c);
-            long b = (r == null ? 0 : r.tileBytes(tile)) + PackSource.namesBytes(tile);
-            synchronized (LOCK) { if (generation == gen) curBytes = curTotal = b; }    // counted as fetched
+        final String pack = PackSource.packOf(tile);
+        // came with an earlier tile's pack; or, for an update, is already this version's map. A download cut short
+        // between a map and its street names is not finished.
+        if (Downloads.upToDate(update, made, fileDate(RoutingFiles.tileFile(c, tile)), PackSource.namesBytes(tile) > 0, fileDate(RoutingFiles.namesFile(c, tile)), emptied.has(pack, tile))) {
+            synchronized (LOCK) {
+                // counted as fetched, once: nothing here when it came with a pack, or a queued one still to fetch counts the pack whole
+                if (generation == gen) curBytes = curTotal = together.contains(tile) ? 0
+                        : Math.max(0, toCome(c, RoutingFiles.regions(c), queue) - toCome(c, RoutingFiles.regions(c), Downloads.minus(queue, java.util.Collections.singleton(tile))));
+            }
             return;
         }
-        String pack = PackSource.packOf(tile);
         if (pack == null) throw new Stop(Downloads.local(Downloads.Action.SKIP, 0, "A map is not offered for download."));
         Regions regions = RoutingFiles.regions(c);
-        final long size = (regions == null ? 0 : regions.tileBytes(tile)) + PackSource.namesBytes(tile);
-        if (!update && emptied.contains(pack)) throw new Stop(Downloads.local(Downloads.Action.SKIP, 0, ""));       // the pack came without this tile: nothing is there (sea)
-        synchronized (LOCK) { if (generation == gen) { curTotal = size; curBytes = 0; } }
+        if (Downloads.notInPack(update, fileDate(RoutingFiles.tileFile(c, tile)), emptied.has(pack, tile))) throw new Stop(Downloads.local(Downloads.Action.SKIP, 0, ""));       // the pack came without this tile: nothing is there (sea)
+        // looked at before every pack: a full phone would else fetch it again at every "Resume", only to fail at the copy
+        Set<String> asked;
+        synchronized (LOCK) { asked = new HashSet<>(queue); }
+        long storeCopy = 0, fresh = 0, replaced = 0;
+        for (String t : PackSource.tilesOf(pack)) {
+            storeCopy += PackSource.mapBytes(regions, t);
+            if (!RoutingFiles.tileFile(c, t).isFile()) fresh += Downloads.copied(update, false, asked.contains(t)) ? PackSource.mapBytes(regions, t) : 0;
+            else if (update) replaced = Math.max(replaced, regions == null ? 0 : regions.tileBytes(t));
+        }
+        // up to 3 s: the store deletes the last pack's copy in the background, and it may still be there
+        long need = Downloads.packRoom(packs.here(c, pack) ? 0 : storeCopy, fresh, replaced);
+        for (int i = 0; !Downloads.fits(need, RoutingFiles.freeBytes(c)); i++) {
+            if (stale(gen)) throw new Cancelled();
+            if (i >= 10) throw full();
+            Thread.sleep(300);
+        }
+        // the bar is the whole pack's: its other queued tiles come with it and are counted here, not again in their turn
+        final long size = storeCopy;
+        synchronized (LOCK) {
+            if (generation == gen) {
+                together.addAll(Downloads.arriveWith(queue, pack, PackSource::packOf));
+                curTotal = size;
+                curBytes = 0;
+            }
+        }
         File dir;
         synchronized (LOCK) { fetching = true; pauseForWifi = false; }
+        final Downloads.Arrival arrival = new Downloads.Arrival();
+        final boolean[] lost = new boolean[1];
+        final ConnectivityManager cm = (ConnectivityManager) c.getSystemService(Context.CONNECTIVITY_SERVICE);
+        // from here on the store may hold a copy: remembered, so it is given back also when the app is ended before that
+        notePack(c, pack, true);
         try {
             dir = packs.fetch(c, pack, new PackSource.Progress() {
                 @Override public void at(long done, long total) {
-                    hold(wake);
-                    // the bar is this tile's: the pack's progress, scaled to it (leaving the last tenth for the copy)
+                    if (arrival.arrived(done, total)) hold(wake);      // a pack that stands still does not keep the phone awake
+                    // leaving the last tenth for the copy
                     synchronized (LOCK) { if (generation == gen && total > 0) curBytes = (long) (size * 0.9 * done / total); }
                     if (android.os.SystemClock.elapsedRealtime() - lastTold > 500) tell();
                 }
-                @Override public boolean cancelled() { synchronized (LOCK) { return generation != gen || pauseForWifi || halt != null; } }
+                @Override public boolean cancelled() {
+                    lost[0] = arrival.lost(networkUp(cm), android.os.SystemClock.elapsedRealtime());
+                    synchronized (LOCK) { return generation != gen || pauseForWifi || halt != null || lost[0]; }
+                }
             });
+            hold(wake);
         } catch (PackSource.NeedsWifi e) {
             if (stale(gen)) throw new Cancelled();
             // the store will not send it over this network although the phone calls it unmetered (or wants an
@@ -677,6 +757,8 @@ final class MapDownloader {
             boolean wifi;
             synchronized (LOCK) { wifi = pauseForWifi; pauseForWifi = false; }
             if (wifi) throw new Stop(Downloads.local(Downloads.Action.PAUSE, 0, MSG_WIFI));     // the gate waits for Wi-Fi
+            if (lost[0]) throw new Stop(Downloads.local(Downloads.Action.PAUSE, 0, Downloads.MSG_NO_NETWORK));     // the gate waits, without a wake lock
+            if (e instanceof PackSource.StoreError) throw e;        // the worker knows how often it was tried
             throw new Stop(Downloads.local(Downloads.Action.STOP, 0, e.getMessage()));
         } finally {
             synchronized (LOCK) { fetching = false; }
@@ -690,18 +772,25 @@ final class MapDownloader {
             File from = new File(osm, Rd5.fileName(t)), dest = RoutingFiles.tileFile(c, t);
             if (!from.isFile()) {
                 // the rest of the pack is still copied: the SKIP for this tile is thrown after the loop
+                emptied.tile(t, true);      // nothing to leave out
                 continue;
             }
+            // the queue as it is now: a map chosen while the pack was on its way is taken along
+            boolean queued;
+            synchronized (LOCK) { queued = wanted || queue.contains(t); }
+            boolean copied = Downloads.copied(update, dest.isFile(), queued);
+            emptied.tile(t, copied);
+            if (!copied) continue;
             // an update also renews the other tiles of the pack that are older: the pack is here once, not once per tile
             if (!dest.isFile() || update && (wanted || made > 0 && dest.lastModified() < made)) {
                 File part = RoutingFiles.partFile(c, t);
-                copyFile(from, part);
+                copyFile(c, from, part);
                 install(c, new Target(t, t, null, dest, part, 0, false), made > 0 ? made : from.lastModified(), gen);
             }
             File names = new File(osm, dev.hodegos.route.Names.fileName(t)), namesDest = RoutingFiles.namesFile(c, t);
             if (names.isFile() && (!namesDest.isFile() || update && (wanted || made > 0 && namesDest.lastModified() < made))) {
                 File part = RoutingFiles.namesPartFile(c, t);
-                copyFile(names, part);
+                copyFile(c, names, part);
                 install(c, new Target(t, t + NAMES_KEY, null, namesDest, part, 0, true), made > 0 ? made : names.lastModified(), gen);
             }
         }
@@ -709,17 +798,32 @@ final class MapDownloader {
         } finally {
             // also after a copy that failed or was cancelled: the store's copy is never left behind
             packs.remove(c, pack);
-            if (whole) emptied.add(pack);
+            notePack(c, pack, false);
+            if (whole) emptied.pack(pack);
         }
         if (!RoutingFiles.tileFile(c, tile).isFile()) throw new Stop(Downloads.local(Downloads.Action.SKIP, 0, ""));
         synchronized (LOCK) { if (generation == gen) curBytes = size; }
     }
 
-    private static void copyFile(File from, File to) throws IOException {
+    /** Of these tiles, the ones an update has to fetch (see {@link Downloads#outdated}). */
+    static List<String> outdated(Context c, Collection<String> tiles) {
+        return Downloads.outdated(tiles, absent(c), PackSource.date(c), t -> fileDate(RoutingFiles.tileFile(c, t)),
+                t -> PackSource.namesBytes(t) > 0, t -> fileDate(RoutingFiles.namesFile(c, t)));
+    }
+
+    /** When a file on the phone was made, -1 when it is not there. */
+    private static long fileDate(File f) { return f.isFile() ? f.lastModified() : -1; }
+
+    private static void copyFile(Context c, File from, File to) throws IOException {
         try (InputStream in = new java.io.FileInputStream(from); FileOutputStream out = new FileOutputStream(to)) {
             byte[] buf = new byte[1 << 16];
             for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
             out.getFD().sync();
+        } catch (IOException e) {
+            // told apart before the half-made copy goes: it is what filled the phone
+            boolean full = full(c, e);
+            to.delete();
+            throw full ? new IOException("No space left", e) : e;
         }
     }
 

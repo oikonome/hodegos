@@ -81,7 +81,8 @@ public final class ArrowArt {
      * @param maneuver       a {@link Maneuver} type constant; {@link Maneuver#WAITING} gives three dots, anything unknown the straight arrow
      * @param roundaboutExit for a roundabout: the exit number, negative for a clockwise (left-hand traffic)
      *                       roundabout, 0 = unknown; or an exit code that also holds the direction of the exit
-     *                       ({@link Maneuver#exitCode()}), which is then drawn where it really is
+     *                       ({@link Maneuver#exitCode()}), which is then drawn where it really is.
+     *                       For a U-turn: negative = to the right (left-hand traffic)
      */
     public static Art of(int maneuver, int roundaboutExit) {
         return of(maneuver, roundaboutExit < 0 ? -Maneuver.exitNumber(roundaboutExit) : Maneuver.exitNumber(roundaboutExit), Maneuver.exitTurn(roundaboutExit));
@@ -107,7 +108,7 @@ public final class ArrowArt {
             case Maneuver.KEEP_LEFT: return mirror(fork(28, 28, 75));
             case Maneuver.EXIT_RIGHT: return fork(38, 0, 95);
             case Maneuver.EXIT_LEFT: return mirror(fork(38, 0, 95));
-            case Maneuver.UTURN: return uturn();
+            case Maneuver.UTURN: return roundaboutExit < 0 ? mirror(uturn()) : uturn();
             case Maneuver.ROUNDABOUT: return roundaboutExit < 0 ? mirror(roundabout(-roundaboutExit, -exitTurn)) : roundabout(roundaboutExit, exitTurn);
             case Maneuver.ARRIVE: return flag();
             case Maneuver.WAITING: return dots();

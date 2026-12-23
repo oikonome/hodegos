@@ -10,7 +10,8 @@ import java.util.Map;
  *
  * {@link #refresh} looks at the files again: a pack that appeared, changed or went away since is taken up
  * or dropped. The router calls it before naming each route, so a file put there by hand is used by the next
- * route without a restart. At most {@link #OPEN_MAX} packs are open. Thread-safe. Plain Java.
+ * route without a restart; {@link #roads} and {@link #overview} call it themselves, so a map on the screen
+ * shows a file that was just downloaded. At most {@link #OPEN_MAX} packs are open. Thread-safe. Plain Java.
  */
 public final class NamePacks implements NameSource {
     public static final int OPEN_MAX = 4;
@@ -31,6 +32,9 @@ public final class NamePacks implements NameSource {
     /** The pack file of a tile in a tile directory. */
     public static File file(File dir, String tile) { return new File(dir, Names.fileName(tile)); }
 
+    /** Where the {@link Overview} of a tile is kept. */
+    public static File overviewFile(File cacheDir, String tile) { return new File(cacheDir, tile + ".overview"); }
+
     /** Forget what is known about files that changed, appeared or went away. Cheap: one look per tile used so far. */
     public synchronized void refresh() {
         java.util.Iterator<Map.Entry<String, Entry>> it = open.entrySet().iterator();
@@ -44,6 +48,14 @@ public final class NamePacks implements NameSource {
                 it.remove();
             }
         }
+    }
+
+    /** Which names files are in the directory, with their sizes and dates: another text = a map came, was renewed or went. */
+    public String listing() {
+        java.util.TreeSet<String> out = new java.util.TreeSet<>();
+        File[] files = dir.listFiles();
+        if (files != null) for (File f : files) if (f.getName().endsWith(Names.SUFFIX)) out.add(f.getName() + " " + f.length() + " " + f.lastModified());
+        return String.join(",", out);
     }
 
     /** Close every pack (they are opened again when needed). */
@@ -109,6 +121,7 @@ public final class NamePacks implements NameSource {
     public synchronized int roads(double south, double west, double north, double east, int maxKind, int maxCells, Names.RoadSink sink) {
         try {
             if (!(north >= south) || !(east >= west) || north - south > 20 || east - west > 20) return -1;
+            refresh();
             int total = 0;
             for (String tile : Rd5.tilesForBox(south, west, north, east)) {
                 Names p = pack(tile);
@@ -135,6 +148,7 @@ public final class NamePacks implements NameSource {
         long length, modified;
         synchronized (this) {
             if (Rd5.southWest(tile) == null) return null;
+            refresh();
             p = pack(tile);
             Entry e = open.get(tile);
             if (p == null || e == null) return null;
@@ -144,7 +158,7 @@ public final class NamePacks implements NameSource {
             Overview have = overviews.get(tile);
             if (have != null && of != null && of[0] == length && of[1] == modified) return have;
         }
-        File f = cacheDir == null ? null : new File(cacheDir, tile + ".overview");
+        File f = cacheDir == null ? null : overviewFile(cacheDir, tile);
         Overview o = Overview.load(f, length, modified);
         if (o == null) {
             o = Overview.build(p);      // the pack reads under its own lock; lookups wait for single blocks only

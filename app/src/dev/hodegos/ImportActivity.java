@@ -1,13 +1,18 @@
 package dev.hodegos;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
+import android.content.ComponentName;
 import android.content.Intent;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import dev.hodegos.theme.Designs;
 import dev.hodegos.theme.ThemeSpec;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -15,12 +20,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * (DesignImport), then the user is asked "Import design '...'?"; only after "Import" is anything stored.
  * A file that is not a Hodegos design gets a plain message. Shows nothing but its dialogs: "Reading\u2026"
  * at once (the file comes from another app, which may take its time), and a message instead when that app
- * has not handed the file over after READ_TIMEOUT_MS.
+ * has not handed the file over after DesignImport.READ_TIMEOUT_MS.
  */
 public class ImportActivity extends Activity {
-    /** How long the app that holds the file gets to hand it over. */
-    static final long READ_TIMEOUT_MS = 15_000;
-
     private boolean alive;
     private AlertDialog dialog;
     private final Handler main = new Handler(Looper.getMainLooper());
@@ -62,7 +64,7 @@ public class ImportActivity extends Activity {
             reader.interrupt();         // helps where the provider's read can be interrupted; if not, the thread ends when it does
             if (!alive || isFinishing()) return;
             closeDialog();
-            message("The file could not be read. Save it to the phone first.");
+            message(DesignImport.TOO_SLOW);
         };
         dialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setMessage("Reading\u2026")
                 .setOnCancelListener(x -> {         // back or a tap outside: give up
@@ -71,7 +73,7 @@ public class ImportActivity extends Activity {
                     reader.interrupt();
                     finish();
                 }).show();
-        main.postDelayed(readTimeout, READ_TIMEOUT_MS);
+        main.postDelayed(readTimeout, DesignImport.READ_TIMEOUT_MS);
         reader.start();
     }
 
@@ -86,13 +88,26 @@ public class ImportActivity extends Activity {
     protected void onDestroy() {
         alive = false;
         if (readTimeout != null) main.removeCallbacks(readTimeout);
-        if (dialog != null && dialog.isShowing()) dialog.dismiss();
+        closeDialog();
         super.onDestroy();
     }
 
     private void message(String text) {
         dialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Hodegos").setMessage(text)
-                .setPositiveButton("OK", null).setOnDismissListener(x -> finish()).show();
+                .setPositiveButton("OK", null).setOnDismissListener(x -> { if (alive) finish(); }).show();
+    }
+
+    /** The class on top of each of the app's tasks. */
+    private List<String> tops() {
+        List<String> out = new ArrayList<>();
+        for (ActivityManager.AppTask t : getSystemService(ActivityManager.class).getAppTasks()) {
+            try {
+                ComponentName top = t.getTaskInfo().topActivity;
+                if (top != null) out.add(top.getClassName());
+            } catch (RuntimeException gone) {       // the task ended meanwhile
+            }
+        }
+        return out;
     }
 
     private void ask(DesignImport.Checked d) {
@@ -102,7 +117,7 @@ public class ImportActivity extends Activity {
                         + ". It is added to your designs, not sent to the dash.")
                 .setPositiveButton("Import", (x, w) -> store(d))
                 .setNegativeButton("Cancel", null)
-                .setOnDismissListener(x -> { if (dialog != null && !storing) finish(); })
+                .setOnDismissListener(x -> { if (dialog == x && !storing) finish(); })        // not when a message has taken its place
                 .show();
     }
 
@@ -121,9 +136,10 @@ public class ImportActivity extends Activity {
                 storing = false;
                 if (!alive || isFinishing()) return;
                 if (s == null) { message(err); return; }
+                if (!Designs.importMayOpen(tops())) { message("Added to your designs."); return; }
                 Faces.setSelected(this, s);         // shown when the Dash screens open; the send queue is left alone
                 startActivity(new Intent(this, DashScreensActivity.class).putExtra(DashScreensActivity.EXTRA_TAB, s.kind)
-                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP));
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_CLEAR_TOP | Intent.FLAG_ACTIVITY_SINGLE_TOP));
                 finish();
             });
         }, "hodegos-import").start();

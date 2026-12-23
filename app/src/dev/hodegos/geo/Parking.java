@@ -29,7 +29,7 @@ public final class Parking {
     /** The phone's position on the Find screen: one this young is not given up for a much worse newer one. */
     public static final long LIVE_KEEP_MS = 10_000;
     /** Why the last spot could not be saved (kept with the time; shown on the Find screen). */
-    public static final int MISSED_NONE = 0, MISSED_BACKGROUND = 1, MISSED_NO_LOCATION = 2;
+    public static final int MISSED_NONE = 0, MISSED_BACKGROUND = 1, MISSED_NO_LOCATION = 2, MISSED_NOT_ALLOWED = 3;
     /** How long to wait for a new position. */
     public static final long FIX_TIMEOUT_MS = 20_000;
     /** A parking that could not be saved came this much later than the saved spot: the scooter has probably moved since. */
@@ -71,6 +71,7 @@ public final class Parking {
         if (missedAt <= 0 || why == MISSED_NONE || missedAt <= spotAt) return "";
         if (why == MISSED_BACKGROUND)
             return "The last spot could not be saved: Hodegos was started in the background. Open Hodegos once before you ride, or allow location \"all the time\" in Settings.";
+        if (why == MISSED_NOT_ALLOWED) return "The last spot could not be saved: location was not allowed.";
         return "The last spot could not be saved: the phone gave no location.";
     }
 
@@ -81,6 +82,30 @@ public final class Parking {
 
     /** No new position came: may the last one the phone had stand in? */
     public static boolean usable(long ageMs) { return ageMs >= 0 && ageMs <= USABLE_FIX_MS; }
+
+    /** An older position beats a poor new one only up to this age, and is taken to be off by this much more per second. */
+    public static final long KEEP_LAST_MS = 60_000;
+    public static final float DRIFT_M_PER_S = 15;
+
+    /**
+     * How far off a position the phone had, ageMs old, may be by now: its radius plus how far the scooter may have
+     * gone since. Float.MAX_VALUE for one not to be kept: too old, or the phone did not say how accurate it is.
+     */
+    public static float keepRadius(float accuracyM, long ageMs) {
+        if (!(accuracyM > 0) || ageMs < 0 || ageMs > KEEP_LAST_MS) return Float.MAX_VALUE;
+        return accuracyM + DRIFT_M_PER_S * ageMs / 1000;
+    }
+
+    /**
+     * Only a poor new position came (a garage: no GPS, a cell tower's answer a kilometre wide): is the one the phone
+     * had when it was asked, ageMs old then, still the better parked spot? Yes when its radius, plus how far the
+     * scooter may have gone since, is smaller. Accuracy 0 or less = the phone did not say: no reason to keep the last
+     * one, and very poor for the new one.
+     */
+    public static boolean keepLast(float lastAccuracyM, long ageMs, float newAccuracyM) {
+        float n = newAccuracyM > 0 ? newAccuracyM : 10_000;
+        return n > GOOD_ACCURACY_M && keepRadius(lastAccuracyM, ageMs) < n;
+    }
 
     /** The saved spot is clearly older than the last parking that could not be saved: the scooter was ridden in between. */
     public static boolean movedSince(long spotAt, long missedAt) { return spotAt > 0 && missedAt - spotAt > MOVED_SINCE_MS; }

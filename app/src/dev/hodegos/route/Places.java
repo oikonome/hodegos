@@ -145,6 +145,12 @@ public final class Places {
         return true;
     }
 
+    /** The favourite at another place that {@link #setFavourite} would replace; null when nothing is lost by saving. */
+    public Place replacedBy(String name, double lat, double lon) {
+        Place old = favourite(name);
+        return old == null || old.near(lat, lon) ? null : old;
+    }
+
     /** False when there is no favourite of the old name, the new name is empty, or another favourite has it. */
     public boolean renameFavourite(String oldName, String newName) {
         Place old = favourite(oldName);

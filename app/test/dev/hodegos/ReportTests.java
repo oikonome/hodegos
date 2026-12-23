@@ -67,9 +67,10 @@ final class ReportTests {
         String on = ReportBuilder.diagnostics(d);
         d.parkSaved = true;
         d.permPreciseLocation = true;
+        d.batteryRestricted = true;
         String saved = ReportBuilder.diagnostics(d);
         check(off.contains("Remember where I parked: off\n") && on.contains("Remember where I parked: on, no spot saved\n")
-                        && saved.contains("Remember where I parked: on, a spot is saved\n") && saved.contains("Location (precise): yes"),
+                        && saved.contains("Remember where I parked: on, a spot is saved\n") && saved.contains("Location (precise): yes") && saved.contains("Battery use restricted: yes"),
                 "parked spot in the diagnostics: on or off, and whether a spot is saved");
         // no field of the report's data can hold a position: no number with a fraction anywhere in it
         boolean numeric = false;

@@ -31,6 +31,8 @@ import java.util.Set;
  */
 final class MapView extends View {
     private static final double FIT_MAX_ZOOM = 17, ONE_MARK_ZOOM = 16.5;
+    /** The longest the scale gets. */
+    private static final int SCALE_DP = 110;
 
     private final TileStore store;
     /** A tile is drawn this many pixels wide at a whole zoom step: larger than its 256 on a dense screen, so the street names stay readable. */
@@ -61,6 +63,8 @@ final class MapView extends View {
     /** Keep the dot in the middle at the zoom the user left it (while riding), instead of fitting the marks. */
     private boolean follow;
     private LongPress onLongPress;
+    /** The label of the map data's credit, laid over the bottom end of the map; null = none. */
+    private android.view.ViewGroup credit;
     private final Path routePath = new Path();
     private final RouteLine.Sink routeSink = new RouteLine.Sink() {
         @Override public void moveTo(float x, float y) { routePath.moveTo(x, y); }
@@ -112,7 +116,20 @@ final class MapView extends View {
     /** Called (UI thread) the first time the user moves or zooms the map: the screen then offers to centre it again. */
     void setOnMoved(Runnable r) { onMoved = r; }
 
+    /** The user has moved or zoomed the map since the last {@link #fit}. */
+    boolean moved() { return moved; }
+
     void setOnLongPress(LongPress l) { onLongPress = l; }
+
+    /** The credit the screen puts over the map ({@link Ui#mapCredit}), a child of the same frame: the scale keeps clear of it. */
+    void setCredit(android.view.ViewGroup c) { credit = c; }
+
+    /** How far the scale is raised: at a large font size the credit is as wide as the map and would cover it. */
+    private float creditHeight() {
+        View label = credit == null ? null : credit.getChildAt(0);
+        if (label == null || credit.getLeft() + label.getLeft() - getLeft() > (12 + SCALE_DP + 6) * dp) return 0;
+        return label.getHeight();
+    }
 
     void setLink(boolean on) { if (link != on) { link = on; invalidate(); } }
 
@@ -203,6 +220,14 @@ final class MapView extends View {
     protected void onSizeChanged(int w, int h, int ow, int oh) {
         super.onSizeChanged(w, h, ow, oh);
         if (fitWhenSized || !moved) fit();
+    }
+
+    @Override
+    protected void onWindowVisibilityChanged(int visibility) {
+        super.onWindowVisibilityChanged(visibility);
+        if (visibility != VISIBLE) return;
+        store.lookAgain();
+        invalidate();
     }
 
     private double worldPx() { return tilePx * Math.pow(2, zoom); }
@@ -374,9 +399,9 @@ final class MapView extends View {
 
     private void scale(Canvas c, int h, double mpp, boolean onMap) {
         if (mpp <= 0) return;
-        Mercator.Scale s = Mercator.scale(mpp, 110 * dp, miles);
+        Mercator.Scale s = Mercator.scale(mpp, SCALE_DP * dp, miles);
         if (s == null || s.px < 8 * dp || s.px > getWidth()) return;
-        float x = 12 * dp, y = h - 14 * dp, len = (float) s.px;
+        float x = 12 * dp, y = h - 14 * dp - creditHeight(), len = (float) s.px;
         // light on the dark map and on the plain background alike
         if (onMap) {
             stroke.setColor(0xCCFFFFFF);

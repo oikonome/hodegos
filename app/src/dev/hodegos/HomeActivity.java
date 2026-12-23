@@ -20,7 +20,7 @@ import dev.hodegos.theme.ThemeSpec;
  * and Find my scooter (its own screen: the parked spot and
  * "Blink the lights"), and a quiet row for Settings. The status card says what is wrong in one line ending in "Tap to ...",
  * and the tap does exactly that ({@link #heroDo}): allow Bluetooth or pair (the wizard's step), turn Bluetooth
- * on (Android's question), connect, start; with nothing to fix it opens the dash screens.
+ * on (Android's question), open the Bluetooth settings, connect, start; with nothing to fix it opens the dash screens.
  */
 public class HomeActivity extends Activity implements DashService.Listener, Osm.Listener {
     private LinearLayout content, chip;
@@ -30,7 +30,7 @@ public class HomeActivity extends Activity implements DashService.Listener, Osm.
     private String faceKey = "", lastTitle = "";
     private boolean alive, mapsInstalled;
     /** What a tap on the status card does, set with its text in {@link #refresh}. */
-    private static final int DO_FACES = 0, DO_PERMS = 1, DO_PAIR = 2, DO_BT_ON = 3, DO_CONNECT = 4, DO_START = 5;
+    private static final int DO_FACES = 0, DO_PERMS = 1, DO_PAIR = 2, DO_BT_ON = 3, DO_CONNECT = 4, DO_START = 5, DO_BT_SETTINGS = 6;
     private int heroDo = DO_FACES;
     /** Android reports notification access a moment after its dialog closed: looked at twice a second for 10 s after coming back. */
     private long watchFrom;
@@ -45,10 +45,15 @@ public class HomeActivity extends Activity implements DashService.Listener, Osm.
     private long mapsCheckedAt;
     private LinearLayout quietRow;
     private LinearLayout pausedRow;
+    /** "Battery use is restricted": also while connected, for opening the app is what connects it then. */
+    private LinearLayout restrictedCard;
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
     private final java.util.concurrent.atomic.AtomicBoolean refreshQueued = new java.util.concurrent.atomic.AtomicBoolean();
     /** Said on the status card when the saved dash is no longer paired with the phone. */
     static final String UNPAIRED = "The dash is no longer paired. Tap to pair.";
+
+    /** The dash lost its side of the pairing; the phone's is still there and has to go first (Android 16+). */
+    static final String FORGOT_PHONE = Pairing.FORGOT_PHONE + " Tap to open them.";
 
     @Override
     protected void onCreate(Bundle b) {
@@ -90,6 +95,12 @@ public class HomeActivity extends Activity implements DashService.Listener, Osm.
         row.addView(right, rp);
         hero.addView(row);
         content.addView(hero, Ui.block(this, 4));
+
+        restrictedCard = Ui.card(this);
+        restrictedCard.addView(Ui.text(this, Perms.RESTRICTED, Ui.T_BODY, Ui.WARN, false));
+        restrictedCard.addView(Ui.secondary(this, "Open the phone's settings", v -> Perms.openAppSettings(this)), Ui.block(this, 10));
+        content.addView(restrictedCard, Ui.block(this, 12));
+        Ui.show(restrictedCard, false);
 
         // ---- the three things to do
         TextView[] sub = new TextView[1];
@@ -157,6 +168,7 @@ public class HomeActivity extends Activity implements DashService.Listener, Osm.
     protected void onResume() {
         super.onResume();
         if (content == null) return;
+        Ui.show(restrictedCard, Perms.backgroundRestricted(this));      // it changes only in the phone's settings
         refresh();
         watchFrom = android.os.SystemClock.elapsedRealtime();
         ui.removeCallbacks(poll);
@@ -200,7 +212,14 @@ public class HomeActivity extends Activity implements DashService.Listener, Osm.
     /** The card says "Not paired": the saved dash is no longer paired with the phone, and nothing more telling (stopped, connected, connecting) is shown. */
     private boolean unpaired(DashService s) {
         if (s == null ? Config.userQuit(this) : s.isConnected() || s.isConnecting()) return false;
-        return DashService.savedDashUnpaired(this);
+        return DashService.savedDashUnpaired(this) || DashService.savedDashForgotPhone(this);
+    }
+
+    /** The text for {@link #unpaired}, and what a tap does about it. */
+    private String unpairedText() {
+        boolean forgot = DashService.savedDashForgotPhone(this);
+        heroDo = forgot ? DO_BT_SETTINGS : DO_PAIR;
+        return forgot ? FORGOT_PHONE : UNPAIRED;
     }
 
     /** The status card does what its text says ({@link #heroDo}, set by refresh()); with nothing to fix it opens the dash screens. */
@@ -210,6 +229,7 @@ public class HomeActivity extends Activity implements DashService.Listener, Osm.
             case DO_PERMS: startActivity(SetupWizardActivity.at(this, SetupWizardActivity.PERMISSIONS)); return;
             case DO_PAIR: startActivity(SetupWizardActivity.at(this, SetupWizardActivity.PAIR)); return;
             case DO_BT_ON: Pairing.enableBluetooth(this); return;
+            case DO_BT_SETTINGS: Pairing.openBluetoothSettings(this); return;
             case DO_CONNECT: {
                 String last = Config.lastDash(this);
                 if (last != null) DashService.requestConnect(this, last, 0);
@@ -232,23 +252,27 @@ public class HomeActivity extends Activity implements DashService.Listener, Osm.
     private boolean mapsThere() {
         long now = android.os.SystemClock.elapsedRealtime();
         if (mapsCheckedAt == 0 || now - mapsCheckedAt > 10_000) {
-            mapsInstalled = mapsIntent() != null;
+            mapsInstalled = mapsIntent(this) != null;
             mapsCheckedAt = now;
         }
         return mapsInstalled;
     }
 
     /** Launch intent of Google Maps, or null when it is not installed (or disabled). */
-    private Intent mapsIntent() {
-        try { return getPackageManager().getLaunchIntentForPackage(GoogleMapsSource.MAPS); }
+    static Intent mapsIntent(android.content.Context c) {
+        try { return c.getPackageManager().getLaunchIntentForPackage(GoogleMapsSource.MAPS); }
         catch (RuntimeException e) { return null; }
     }
 
+    /** Notification access is missing and this phone cannot give it: Google Maps is no source here. */
+    private boolean cannotRead() { return !Config.notificationAccess(this) && !NotifyAccess.possible(this); }
+
     private void openNavigation() {
         if (Config.SOURCE_OSM.equals(Config.navSource(this)) || Osm.active() || Osm.paused()) { Osm.openNavigate(this); return; }
-        Intent maps = mapsIntent();
-        if (maps == null) { startActivity(SetupWizardActivity.at(this, SetupWizardActivity.SOURCE)); return; }      // no Google Maps on this phone: the choice of the source
+        Intent maps = mapsIntent(this);
+        if (maps == null || cannotRead()) { startActivity(SetupWizardActivity.at(this, SetupWizardActivity.SOURCE)); return; }      // no Google Maps on this phone, or no way to read its directions: the choice of the source
         if (!Config.notificationAccess(this)) { NotifyAccess.request(this); return; }
+        if (NotificationRouter.silent(this)) { NotifyAccess.openSettings(this); return; }
         try { startActivity(maps); } catch (RuntimeException e) { startActivity(SetupWizardActivity.at(this, SetupWizardActivity.SOURCE)); }
     }
 
@@ -344,7 +368,8 @@ public class HomeActivity extends Activity implements DashService.Listener, Osm.
                 heroDo = DO_PERMS;
             } else if (quit) {
                 title = "Stopped";
-                detail = "Tap Start to connect.";
+                detail = "Tap to start.";
+                heroDo = DO_START;
                 icon = R.drawable.ic_off;
                 color = Ui.HINT;
             } else if (Config.lastDash(this) == null) {
@@ -354,9 +379,8 @@ public class HomeActivity extends Activity implements DashService.Listener, Osm.
                 heroDo = DO_PAIR;
             } else if (unpaired(s)) {
                 title = "Not paired";
-                detail = UNPAIRED;
+                detail = unpairedText();
                 icon = R.drawable.ic_warn;
-                heroDo = DO_PAIR;
             } else if (!startError.isEmpty()) {
                 title = "Not running";
                 detail = "Hodegos could not start. Tap to try again.";
@@ -390,9 +414,8 @@ public class HomeActivity extends Activity implements DashService.Listener, Osm.
             detail = "";
         } else if (unpaired(s)) {
             title = "Not paired";
-            detail = UNPAIRED;
+            detail = unpairedText();
             icon = R.drawable.ic_warn;
-            heroDo = DO_PAIR;
         } else if (Boolean.FALSE.equals(DashService.bluetoothOn(this))) {
             title = "Bluetooth off";
             detail = "Bluetooth is off. Tap to turn it on.";
@@ -429,8 +452,14 @@ public class HomeActivity extends Activity implements DashService.Listener, Osm.
         } else if (!mapsThere()) {
             nav = "Google Maps is not installed. Tap to use offline navigation.";
             navWarn = true;
+        } else if (cannotRead()) {
+            nav = NotifyAccess.IMPOSSIBLE + " Tap to use offline navigation.";
+            navWarn = true;
         } else if (!Config.notificationAccess(this)) {
             nav = "Needs notification access. Tap to allow.";
+            navWarn = true;
+        } else if (NotificationRouter.silent(this)) {
+            nav = "Android has not connected notification access. Tap, then switch it off and on.";
             navWarn = true;
         } else {
             nav = "Start a route in Google Maps. Tap to open it.";

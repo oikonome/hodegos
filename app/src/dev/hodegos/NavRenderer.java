@@ -157,7 +157,7 @@ final class NavRenderer implements NavController.Renderer {
     static byte[] arrowPng(int kind) { return png(arrow(kind)); }
 
     /**
-     * Road name: one line, shrunk to fit and then ellipsized, on a transparent strip of the given size
+     * Road name: one line, shrunk to fit, else two lines and then ellipsized, on a transparent strip of the given size
      * (251x77 for the current road, 265x92 for the next one; the text is as much smaller as the strip is lower).
      */
     @Override
@@ -173,7 +173,7 @@ final class NavRenderer implements NavController.Renderer {
         float size = Math.round(34f * ROAD_H / NavController.NEXT_ROAD_H);
         p.setTextSize(size);
         // a text that does not fit gets smaller letters, then its street-sign short form ("N Sample Blvd"),
-        // then goes without what can be spared ("Exit 10" without the destination), and only then is cut
+        // then goes without what can be spared ("Exit 10" without the destination), then takes two lines, and only then is cut
         final float full = size;
         String[] forms = dev.hodegos.route.RoadText.variants(t);
         for (int i = 0; i < forms.length; i++) {
@@ -183,8 +183,19 @@ final class NavRenderer implements NavController.Renderer {
             while (size > 20 && p.measureText(t) > avail) { size -= 2; p.setTextSize(size); }
             if (p.measureText(t) <= avail) break;
         }
-        if (p.measureText(t) > avail) t = TextUtils.ellipsize(t, p, avail, TextUtils.TruncateAt.END).toString();
         Paint.FontMetrics fm = p.getFontMetrics();
+        if (p.measureText(t) > avail) {
+            String[] two;
+            size = Math.max(20, Math.round(26f * ROAD_H / NavController.NEXT_ROAD_H));
+            do {
+                p.setTextSize(size);
+                two = dev.hodegos.nav.NavText.twoLines(dev.hodegos.route.RoadText.abbreviate(forms[0]), avail, p::measureText);
+            } while (p.measureText(two[1]) > avail && --size >= 20);
+            fm = p.getFontMetrics();
+            c.drawText(two[0], pad, ROAD_H / 2f - fm.descent, p);
+            c.drawText(TextUtils.ellipsize(two[1], p, avail, TextUtils.TruncateAt.END).toString(), pad, ROAD_H / 2f - fm.ascent, p);
+            return png(b);
+        }
         c.drawText(t, pad, ROAD_H / 2f - (fm.ascent + fm.descent) / 2f, p);
         return png(b);
     }

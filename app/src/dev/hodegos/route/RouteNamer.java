@@ -14,7 +14,8 @@ import java.util.Map;
  *
  * The result: every segment's road ({@link Route#roadAt}, the "current road"), and for each manoeuvre the road
  * before it and the road it leads onto ({@link Maneuver#roadBefore}, {@link Maneuver#roadAfter}). Onto a slip
- * road the exit number and signed destination are given instead ("Exit 10 toward Lakeview").
+ * road the exit number and signed destination are given instead ("Exit 10 toward Lakeview"). With the names
+ * known, bends that are part of a wide junction are left out ({@link #BEND_BEFORE_TURN_M}).
  *
  * Without a source, or where it knows nothing, the route is returned as it is. Plain Java; nothing is logged.
  */
@@ -29,6 +30,8 @@ public final class RouteNamer {
     public static final int SMOOTH = 3;
     /** The road a manoeuvre leads onto is named by what the route runs on within this many metres after it. */
     public static final double AFTER_M = 150;
+    /** A bend on the same road this close before a turn, or this close after one, is part of the junction and no instruction of its own. */
+    public static final double BEND_BEFORE_TURN_M = 30, BEND_AFTER_TURN_M = 25;
 
     /** The same route with names, or the route itself when there are none to give. */
     public static Route name(Route r, NameSource source) {
@@ -89,12 +92,46 @@ public final class RouteNamer {
                     int votes = 0;
                     for (int k = ka; k < end; k++) if (exit[k] == sign) votes++;
                     if (sign != null && votes * 2 >= end - ka) after = sign;
+                    // a ramp the names know nothing of takes the name of the road beside it, the one being left
+                    else if ((m.type == Maneuver.EXIT_LEFT || m.type == Maneuver.EXIT_RIGHT) && after != null && after.equals(before)) after = null;
                 }
             }
             named.add(m.named(before != null ? before : m.roadBefore, after != null ? after : m.roadAfter));
         }
-        return r.withRoads(roads, named);
+        return r.withRoads(roads, withoutBends(r, named));
     }
+
+    /**
+     * The manoeuvres without the bends inside a wide junction: where a divided road is crossed the engine gives a
+     * "slight right" on the road being ridden and the real turn a few metres on, or a turn and then a bend back on
+     * the road just entered. The turn is what the rider must know from afar. A bend is left out only when it stays
+     * on one road known by name, and never at a slip road, motorway or trunk road, where it can be a fork.
+     */
+    private static List<Maneuver> withoutBends(Route r, List<Maneuver> ms) {
+        List<Maneuver> out = new ArrayList<>(ms);
+        for (int i = out.size() - 1; i >= 0; i--) {
+            Maneuver m = out.get(i);
+            if (!isBend(m.type) || m.roadBefore == null || !m.roadBefore.equals(m.roadAfter) || canFork(r.kindAt(m.index - 1)) || canFork(r.kindAt(m.index))) continue;
+            double at = r.metersAt(m.index);
+            // from the end: the bends after this one are gone already
+            boolean beforeTurn = i + 1 < out.size() && isTurn(out.get(i + 1).type) && r.metersAt(out.get(i + 1).index) - at <= BEND_BEFORE_TURN_M;
+            int k = i - 1;
+            while (k > 0 && isBend(out.get(k).type)) k--;
+            boolean afterTurn = k >= 0 && isTurn(out.get(k).type) && at - r.metersAt(out.get(k).index) <= BEND_AFTER_TURN_M;
+            if (beforeTurn || afterTurn) out.remove(i);
+        }
+        return out;
+    }
+
+    private static boolean isBend(int type) {
+        return type == Maneuver.SLIGHT_LEFT || type == Maneuver.SLIGHT_RIGHT || type == Maneuver.KEEP_LEFT || type == Maneuver.KEEP_RIGHT || type == Maneuver.STRAIGHT;
+    }
+
+    private static boolean isTurn(int type) {
+        return type == Maneuver.LEFT || type == Maneuver.RIGHT || type == Maneuver.SHARP_LEFT || type == Maneuver.SHARP_RIGHT || type == Maneuver.UTURN;
+    }
+
+    private static boolean canFork(int kind) { return kind == Names.LINK || kind == Names.MOTORWAY || kind == Names.TRUNK; }
 
     /** The sample boundary nearest to this distance along the route. */
     private static int sample(double meters, double step, int count) {

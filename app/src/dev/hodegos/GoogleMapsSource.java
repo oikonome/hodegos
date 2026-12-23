@@ -12,6 +12,7 @@ import android.service.notification.StatusBarNotification;
 import android.util.Log;
 import dev.hodegos.nav.NavState;
 import dev.hodegos.nav.NavText;
+import dev.hodegos.nav.UnitWatch;
 import dev.hodegos.proto.Hex;
 import java.io.ByteArrayOutputStream;
 import java.util.Arrays;
@@ -39,6 +40,11 @@ final class GoogleMapsSource {
     private byte[] lastIconPixels, lastIconPng;
     /** What the last delivered state was built from: Maps re-posts the same notification often. */
     private String lastSignature;
+    /** Does Maps count in miles? As in the last title that had a distance; null until one had. */
+    private Boolean miles;
+    /** Finds the units {@link NavText} does not know, and the one last reported in the log. */
+    private final UnitWatch units = new UnitWatch();
+    private String unknownUnit;
 
     /** A notification was posted or updated (any app: others are ignored). Never throws. */
     void posted(StatusBarNotification sbn) {
@@ -66,6 +72,7 @@ final class GoogleMapsSource {
         if (activeKey == null) return;
         activeKey = null;
         lastSignature = null;
+        units.reset();
         lastIconPixels = null;
         lastIconPng = null;
         DashService.navUpdate(ctx, NavState.IDLE, SOURCE);
@@ -94,55 +101,64 @@ final class GoogleMapsSource {
         String title = text(extras, Notification.EXTRA_TITLE), road = text(extras, Notification.EXTRA_TEXT),
                 sub = text(extras, Notification.EXTRA_SUB_TEXT);
         // newer Google Maps: distance and instruction share the title, there is no text, and the trip line has the arrival time only
-        String[] parts = NavText.splitTitle(title);
-        String distTitle = parts != null ? parts[0] : title;
-        int meters = NavText.parseDistanceMeters(distTitle);
+        NavText.Turn turn = NavText.turn(title, road, false);
         NavText.Trip trip = NavText.parseTrip(sub);
         boolean following = sbn.getKey().equals(activeKey);
-        boolean looksLikeNav = Notification.CATEGORY_NAVIGATION.equals(n.category) || meters >= 0 || !trip.isEmpty();
+        boolean looksLikeNav = Notification.CATEGORY_NAVIGATION.equals(n.category) || turn.meters >= 0 || !trip.isEmpty();
         if (!sbn.isOngoing() || !(following || looksLikeNav)) {
             if (following) end();       // the navigation notification turned into something else (arrived)
             return;
         }
         activeKey = sbn.getKey();
+        String unknown = units.seen(title);
+        if (unknown != null) {
+            turn = NavText.turn(title, road, true);
+            if (!unknown.equals(unknownUnit)) DashService.logLine("Google Maps: distance in an unknown unit: " + unknown);
+            unknownUnit = unknown;
+        }
         NavState s = new NavState();
         s.active = true;
-        s.distanceToTurnMeters = meters;
-        s.distanceText = meters >= 0 ? distTitle : null;
-        // with no distance in the title (rerouting, searching for GPS, ...) the title is the message to show; at the
-        // turn itself newer Google Maps drops the distance ("Turn right onto Mill Rd"): the road is taken from that too
-        s.nextRoad = !road.isEmpty() ? road : parts != null ? NavText.roadOf(parts[1]) : meters < 0 && !title.isEmpty() ? NavText.roadOf(NavText.startRoad(title)) : null;
+        s.distanceToTurnMeters = turn.meters;
+        s.distanceText = turn.distanceText;
+        s.nextRoad = turn.road;
         s.eta = trip.eta;
         s.remainingTime = trip.remainingTime;
+        int left = progressLeft(extras);
         if (s.remainingTime == null && s.eta != null) {
             // newer Google Maps writes the arrival time only: the time left follows from the clock
             java.util.Calendar now = java.util.Calendar.getInstance();
-            s.remainingTime = NavText.timeUntil(s.eta, now.get(java.util.Calendar.HOUR_OF_DAY) * 60 + now.get(java.util.Calendar.MINUTE));
+            s.remainingTime = NavText.timeUntil(s.eta, now.get(java.util.Calendar.HOUR_OF_DAY) * 60 + now.get(java.util.Calendar.MINUTE),
+                    android.text.format.DateFormat.is24HourFormat(ctx) ? null : java.text.DateFormatSymbols.getInstance().getAmPmStrings());
+            if (!NavText.plausibleTime(s.remainingTime, left)) s.remainingTime = null;
         }
         s.remainingDistance = trip.remainingDistance;
-        if (s.remainingDistance == null) s.remainingDistance = progressLeft(extras, distTitle);
+        // the notification does not say where the rider is; the phone's time zone names the country
+        s.leftHand = dev.hodegos.geo.DrivingSide.leftZone(java.util.TimeZone.getDefault().getID());
+        Boolean inMiles = NavText.inMiles(turn.distanceText);
+        if (inMiles != null) miles = inMiles;
+        // in the unit the title counts in; at the turn itself, where newer Google Maps' title has no distance, in that
+        // of the last title that had one, before the first one in the dash's
+        if (s.remainingDistance == null && left >= 0) s.remainingDistance = dev.hodegos.geo.Units.distance(left, miles != null ? miles : Config.dashMiles(ctx));
         s.maneuverPng = iconPng(icon);
-        String signature = title + "\n" + road + "\n" + sub + "\n" + (lastIconPixels == null || s.maneuverPng == null ? "-" : Hex.of(lastIconPixels));
+        // the time and the distance left can change while the texts stay the same (they come from the clock and the progress bar)
+        String signature = title + "\n" + road + "\n" + sub + "\n" + s.remainingTime + "\n" + s.remainingDistance + "\n" + s.leftHand + "\n" + (lastIconPixels == null || s.maneuverPng == null ? "-" : Hex.of(lastIconPixels));
         if (signature.equals(lastSignature) && DashService.navState().active) return;
         lastSignature = signature;
         DashService.navUpdate(ctx, s, SOURCE);
     }
 
     /**
-     * The distance left, from the progress bar of newer Google Maps' notification, where it has one
-     * (progressMax = the length of the route in metres, progress = the metres ridden). Null without such a bar.
-     * Written in the unit the title counts in.
+     * The metres left, from the progress bar of newer Google Maps' notification, where it has one
+     * (progressMax = the length of the route in metres, progress = the metres ridden). -1 without such a bar.
      */
-    private static String progressLeft(Bundle extras, String distTitle) {
+    private static int progressLeft(Bundle extras) {
         try {
             String template = extras.getString(Notification.EXTRA_TEMPLATE, "");
             int max = extras.getInt(Notification.EXTRA_PROGRESS_MAX, 0), done = extras.getInt(Notification.EXTRA_PROGRESS, 0);
-            if (!template.endsWith("ProgressStyle") || max < 100 || done < 0 || done > max) return null;
-            Boolean miles = NavText.inMiles(distTitle);
-            if (miles == null) miles = "US".equals(java.util.Locale.getDefault().getCountry());
-            return dev.hodegos.geo.Units.distance(max - done, miles);
+            if (!template.endsWith("ProgressStyle") || max < 100 || done < 0 || done > max) return -1;
+            return max - done;
         } catch (RuntimeException e) {
-            return null;
+            return -1;
         }
     }
 

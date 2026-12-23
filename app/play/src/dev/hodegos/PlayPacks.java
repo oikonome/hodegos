@@ -1,6 +1,7 @@
 package dev.hodegos;
 
 import android.content.Context;
+import com.google.android.play.core.assetpacks.AssetPackException;
 import com.google.android.play.core.assetpacks.AssetPackLocation;
 import com.google.android.play.core.assetpacks.AssetPackManager;
 import com.google.android.play.core.assetpacks.AssetPackManagerFactory;
@@ -46,7 +47,8 @@ final class PlayPacks extends PackSource {
             while (true) {
                 AssetPackState s;
                 synchronized (wake) {
-                    if (failed[0] != null) throw new IOException("Google Play could not start the download.");
+                    if (failed[0] != null) throw new StoreError(failed[0] instanceof AssetPackException ? ((AssetPackException) failed[0]).getErrorCode() : 0,
+                            "Google Play could not start the download.");
                     s = last[0];
                     // every state that is not an end is waited on, also one this code does not know
                     if (s == null || !ended(s.status())) wake.wait(1000);
@@ -64,9 +66,12 @@ final class PlayPacks extends PackSource {
                         if (here == null) throw new IOException("Google Play delivered the map, but it is not on the phone.");
                         return here;
                     case FAILED:
-                        throw new IOException("Google Play could not deliver the map (error " + s.errorCode() + ").");
+                        throw new StoreError(s.errorCode(), "Google Play could not deliver the map (error " + s.errorCode() + ").");
                     case CANCELED:
-                        throw new IOException("Google Play cancelled the download.");
+                        // also what Play still says about a fetch this app has just cancelled itself (Cancel, then
+                        // Download again; Wi-Fi gone and back): an end only when it stays
+                        if (android.os.SystemClock.elapsedRealtime() - since > 10_000) throw new IOException("Google Play cancelled the download.");
+                        break;
                     case WAITING_FOR_WIFI:
                     case REQUIRES_USER_CONFIRMATION:
                         // not left pending: Play would fetch it later into its own storage, where nothing copies it
@@ -96,7 +101,7 @@ final class PlayPacks extends PackSource {
     }
 
     private static boolean ended(int status) {
-        return status == COMPLETED || status == FAILED || status == CANCELED || status == WAITING_FOR_WIFI
+        return status == COMPLETED || status == FAILED || status == WAITING_FOR_WIFI
                 || status == REQUIRES_USER_CONFIRMATION;
     }
 
@@ -105,6 +110,12 @@ final class PlayPacks extends PackSource {
         if (l == null || l.assetsPath() == null) return null;
         File d = new File(l.assetsPath());
         return d.isDirectory() ? d : null;
+    }
+
+    @Override
+    boolean here(Context c, String pack) {
+        try { return dir(AssetPackManagerFactory.getInstance(c.getApplicationContext()), pack) != null; }
+        catch (RuntimeException e) { return false; }
     }
 
     @Override

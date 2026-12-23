@@ -58,6 +58,20 @@ final class NotifyTests {
 
     private static String hex(Out o) { return o == null ? "null" : Hex.of(o.command()); }
 
+    private static Note ringNote(String caller) {
+        Note n = note(DIALER, caller, "Incoming call");
+        n.category = "call"; n.ongoing = true; n.callType = NotifyRouter.CALL_TYPE_INCOMING; n.importance = 5;
+        return n;
+    }
+
+    /** The content rule for a notification its app gave this visibility, on a phone with these settings. */
+    private static int lock(int visibility, int sdk, int override, int channel, boolean otherProfile, boolean hides, boolean none) {
+        Note n = note(CHAT, "Bo", "hi");
+        n.visibility = visibility;
+        NotifyRouter.lockScreen(n, sdk, override, channel, otherProfile, hides, none);
+        return NotifyRouter.contentRule(n);
+    }
+
     static void run() throws Exception {
         NotifyRouter.Settings s = all();
         long t = 1_000_000;
@@ -119,15 +133,19 @@ final class NotifyTests {
         Note m = note(CHAT, "Bo", "first");
         boolean d1 = r.posted(m, s, true, t += 20_000) != null;
         m.text = "second"; m.when++;
-        boolean d2 = r.posted(m, s, true, t + 9_999) == null;
-        boolean d3 = r.posted(m, s, true, t + 10_000) != null;
+        boolean d2 = r.posted(m, s, true, t + 9_900) == null && r.dueIn(t + 9_900) == 100 && r.due(true, t + 9_999) == null;
+        Out second = r.due(true, t + 10_000);
+        boolean d3 = second != null && second.c.equals("Bo: second") && r.dueIn(t + 10_001) == -1;
         boolean d4 = r.posted(m, s, true, t + 60_000) == null;          // same title, text and time again: a re-post, not a new message
         m.text = "third"; m.when++;
         boolean d5 = r.posted(m, s, true, t + 61_000) != null && r.posted(m, s, true, t + 75_000) == null;
         r.removed(m.key, s, true, t + 76_000);
         boolean d6 = r.posted(m, s, true, t + 78_000) != null;           // dismissed and posted again: new to the user too
-        check(d1 && d2 && d3 && d4 && d5 && d6, "same notification key: an update within 10 s is dropped, after 10 s it goes out; an identical re-post never; after removal it counts as new");
+        check(d1 && d2 && d3 && d4 && d5 && d6, "same notification key: a new text within 10 s goes out when they are over; an identical re-post never; after removal it counts as new");
         t += 100_000;
+
+        chats(s);
+        callChanges(s);
 
         // ---- 2 s limit: extras dropped, the latest kept
         r = new NotifyRouter();
@@ -253,6 +271,18 @@ final class NotifyTests {
                         && mc2 != null && mc2.a.equals("Dee Example"),
                 "no call style (older phones): the incoming channel counts as ringing; answered (same notification turns into the ongoing call) -> STOP with an empty caller; "
                         + "missed call by the dialer's channel name, caller taken from the side that names the last caller");
+        // no ring before it: the side that is not just "Missed call" names the caller, whichever app and order
+        String[][] quietMissed = {{"Ann Example", "Missed voice call", "Ann Example"}, {"Missed call", "Ann Example", "Ann Example"},
+                {"Ann Example", "2 missed calls", "Ann Example"}, {"Chat", "Missed call from Ann Example", "Missed call from Ann Example"},
+                {"Missed call", "Missed call", "Missed call"}, {"", "Missed call", "Missed call"}, {"Ann Example", "", "Ann Example"}};
+        StringBuilder wrong = new StringBuilder();
+        for (String[] q : quietMissed) for (String pkg : new String[]{CHAT, DIALER}) {
+            Note qm = note(pkg, q[0], q[1]);
+            qm.category = "missed_call";
+            Out qo = new NotifyRouter().posted(qm, s, true, t);
+            if (qo == null || qo.callState != Proto.CALL_MISSED || !qo.a.equals(q[2])) wrong.append(q[0]).append(" / ").append(q[1]).append("; ");
+        }
+        check(wrong.length() == 0, "a missed call that did not ring here is listed with its caller, name first or \"Missed call\" first " + wrong);
         Note active = note(DIALER, "Cy Example", "Ongoing call");
         active.category = "call"; active.ongoing = true; active.callType = NotifyRouter.CALL_TYPE_ONGOING;
         Note outgoing = note(DIALER, "Cy Example", "Dialing");
@@ -276,6 +306,123 @@ final class NotifyTests {
                         + "listener gone while ringing -> STOP; link gone -> forgotten without a command");
         check(in.describe().equals("incoming call") && stop.describe().equals("call ended") && mc.describe().equals("missed call") && sms.describe().equals("text message")
                 && !app.describe().contains(CHAT) && !app.describe().contains("Bo"), "log lines name the kind only, never the app, sender or text");
+
+        // ---- missed calls: group summary and several notices for one call
+        NotifyRouter ms = new NotifyRouter();
+        Note sum = note(DIALER, "Missed call", "Ann Example"), child = note(DIALER, "Missed call", "Ann Example"), many = note(DIALER, "Missed calls", "3 missed calls");
+        sum.channel = child.channel = many.channel = "phone_missed_call";
+        sum.groupSummary = many.groupSummary = true;
+        Out sumOut = ms.posted(sum, s, true, u), childOut = ms.posted(child, s, true, u + 50), manyOut = ms.posted(many, s, true, u + 100);
+        check(sumOut == null && childOut != null && childOut.a.equals("Ann Example") && manyOut == null,
+                "a missed call with a group summary beside it is listed once; \"3 missed calls\" never goes out as a caller");
+        NotifyRouter mt = new NotifyRouter();
+        Note ringAnn = ringNote("Ann Example"), again2 = note(DIALER, "Missed call", "Ann Example"), bo = note(DIALER, "Missed call", "Bo Example");
+        again2.channel = bo.channel = "phone_missed_call";
+        mt.posted(ringAnn, s, true, u);
+        mt.removed(ringAnn.key, s, true, u + 5000);
+        boolean bothOut = mt.posted(child, s, true, u + 5500) == null && mt.posted(again2, s, true, u + 5600) == null;
+        check(bothOut && mt.posted(bo, s, true, u + 5700) != null, "a second notice for the call that rang on the dash is left out too, another caller's is not");
+
+        // hidden content, or a ring without a name: one notice is left out, a second one may be another call's
+        for (boolean hidden : new boolean[] {true, false}) {
+            NotifyRouter hr = new NotifyRouter();
+            Note ringH1 = ringNote(hidden ? "Ann Example" : ""), annH = note(DIALER, "Missed call", "Ann Example"), bobH = note(DIALER, "Missed call", "Bob Example");
+            if (!hidden) ringH1.text = "";
+            annH.channel = bobH.channel = "phone_missed_call";
+            ringH1.lockScreenHidesPrivate = annH.lockScreenHidesPrivate = bobH.lockScreenHidesPrivate = hidden;
+            Out rang = hr.posted(ringH1, s, true, u);
+            hr.removed(ringH1.key, s, true, u + 5000);
+            Out annOut = hr.posted(annH, s, true, u + 5500);
+            annH.when++;                                          // the same notification, updated
+            Out annAgain = hr.posted(annH, s, true, u + 5600), bobOut = hr.posted(bobH, s, true, u + 8000);
+            check(rang != null && annOut == null && annAgain == null && bobOut != null && bobOut.callState == Proto.CALL_MISSED && bobOut.a.equals(hidden ? NotifyRouter.HIDDEN_MISSED : "Bob Example"),
+                    (hidden ? "hidden content" : "a ring without a caller") + ": the missed notice of the call that rang is left out, that of a second call which never rang on the dash is shown");
+        }
+
+        // ---- the caller's name comes after the first ring notice
+        NotifyRouter nm = new NotifyRouter();
+        Note ringNo = ringNote("555 0100");
+        Out no1 = nm.posted(ringNo, s, true, u);
+        ringNo.title = "Ann Example";
+        Out no2 = nm.posted(ringNo, s, true, u + 800);
+        nm.removed(ringNo.key, s, true, u + 9000);
+        Note byName = note(DIALER, "Missed call", "Ann Example"), byNumber = note(DIALER, "Missed call", "555 0100"), eve = note(DIALER, "Missed call", "Eve Example");
+        byName.category = byNumber.category = eve.category = "missed_call";
+        check(no1 != null && no1.a.equals("555 0100") && no2 == null && nm.posted(byName, s, true, u + 9500) == null && nm.posted(byNumber, s, true, u + 9600) == null
+                        && nm.posted(eve, s, true, u + 9700) != null,
+                "a ringing call whose name replaces the number: its missed notice is left out under either, another caller's is shown");
+
+        check(NotifyRouter.justPosted(t, t) && NotifyRouter.justPosted(t - 4999, t) && !NotifyRouter.justPosted(t - 5000, t) && !NotifyRouter.justPosted(t + 60_000, t),
+                "a message that comes while Android connects the listener is not noted as old: its own event shows it");
+
+        // ---- old messages posted again
+        NotifyRouter old = new NotifyRouter();
+        Note unread = note(CHAT, "Ann", "two hours old"), oldMissed = note(DIALER, "Missed call", "Ann Example");
+        oldMissed.category = "missed_call";
+        boolean off1 = old.posted(unread, s, false, u) == null && old.posted(oldMissed, s, false, u) == null;
+        long v = u + 7_200_000;
+        boolean off2 = old.posted(unread, s, true, v) == null && old.posted(oldMissed, s, true, v) == null;
+        Out fresh1 = old.posted(note(CHAT, "Bo", "new"), s, true, v + 10);
+        old.reset(false);
+        boolean off3 = old.posted(unread, s, true, v + 5000) == null;
+        check(off1 && off2 && fresh1 != null && fresh1.c.equals("Bo: new") && off3,
+                "a message or missed call that came while the dash was away is not shown as new when its app posts it again, nor is one after a link drop");
+        NotifyRouter soonNew = new NotifyRouter();
+        Note chat1 = note(CHAT, "Ann", "one");
+        soonNew.posted(chat1, s, false, v);
+        chat1.text = "two"; chat1.when++;
+        Out two = soonNew.posted(chat1, s, true, v + 1000);
+        soonNew.reset(false);
+        chat1.text = "three"; chat1.when++;
+        Out three = soonNew.posted(chat1, s, true, v + 4000);
+        soonNew.removed(chat1.key, s, true, v + 5000);
+        check(two != null && two.c.equals("Ann: two") && three != null && soonNew.posted(chat1, s, true, v + 8000) != null,
+                "a new text in the same notification goes out right after connecting: the 10 s rule counts only what was sent on this link");
+
+        // ---- the time goes back
+        NotifyRouter back = new NotifyRouter();
+        Note talk = note(CHAT, "Ann", "one");
+        back.posted(talk, s, true, v);
+        long w = v - 3_000_000;
+        Out afterStep = back.posted(note(SMS_APP, "Bo", "after the step back"), s, true, w);
+        talk.text = "two"; talk.when++;
+        Out same = back.posted(talk, s, true, w + 2000);
+        check(afterStep != null && same != null && same.c.equals("Ann: two") && back.dueIn(w + 2000) == -1,
+                "a time before the last message (the clock was set back) neither holds the next message nor takes a new text for a repeat");
+        Set<String> picked = new HashSet<>(List.of(SMS_APP));
+        check(NotifyRouter.appsChosen(picked, SMS_APP) == 0 && NotifyRouter.appsChosen(picked, "") == 1 && NotifyRouter.appsChosen(picked, CHAT) == 1
+                        && NotifyRouter.appsChosen(new HashSet<>(List.of(SMS_APP, CHAT)), SMS_APP) == 1 && NotifyRouter.appsChosen(new HashSet<>(), SMS_APP) == 0,
+                "\"Choose apps\": the SMS app is not counted, its messages have their own switch");
+
+        // ---- lock screen
+        final int NO = NotifyRouter.VISIBILITY_NO_OVERRIDE, PRIV = NotifyRouter.VISIBILITY_PRIVATE, SECRET = NotifyRouter.VISIBILITY_SECRET, PUB = NotifyRouter.VISIBILITY_PUBLIC;
+        check(lock(PRIV, 34, NO, NO, false, false, false) == NotifyRouter.SHOW && lock(PRIV, 34, PRIV, NO, false, true, false) == NotifyRouter.HIDE_CONTENT
+                        && lock(PRIV, 34, SECRET, SECRET, false, false, false) == NotifyRouter.SKIP && lock(SECRET, 34, NO, NO, false, false, false) == NotifyRouter.SKIP
+                        && lock(PRIV, 30, PRIV, PRIV, false, false, false) == NotifyRouter.HIDE_CONTENT && lock(PUB, 34, NO, NO, false, true, false) == NotifyRouter.SHOW,
+                "lock screen: shown, content hidden by the phone or for the channel, secret by the channel or the app");
+        check(lock(PRIV, 34, SECRET, NO, false, true, true) == NotifyRouter.HIDE_CONTENT && lock(PUB, 34, SECRET, NO, false, true, true) == NotifyRouter.HIDE_CONTENT
+                        && lock(PRIV, 30, NO, NO, false, true, true) == NotifyRouter.HIDE_CONTENT && lock(PUB, 30, NO, NO, false, true, true) == NotifyRouter.HIDE_CONTENT
+                        && lock(PRIV, 34, SECRET, SECRET, false, true, true) == NotifyRouter.SKIP && lock(SECRET, 34, SECRET, NO, false, true, true) == NotifyRouter.SKIP,
+                "no notifications on the lock screen at all: the app's name only, on every Android version; a secret channel or app stays secret");
+        check(lock(PRIV, 30, NO, NO, true, false, false) == NotifyRouter.HIDE_CONTENT && lock(PRIV, 34, NO, NO, true, false, false) == NotifyRouter.SHOW
+                        && lock(PRIV, 34, SECRET, NO, true, false, false) == NotifyRouter.SKIP && lock(PRIV, 34, SECRET, NO, true, true, true) == NotifyRouter.SKIP,
+                "work profile: before Android 12 its own setting cannot be read, so the app's name only; from 12 on the system's answer counts");
+
+        check(dev.hodegos.proto.Policy.listenerSilent(false, true, 20_000) && !dev.hodegos.proto.Policy.listenerSilent(false, true, 19_999)
+                        && !dev.hodegos.proto.Policy.listenerSilent(true, true, 60_000) && !dev.hodegos.proto.Policy.listenerSilent(false, false, 60_000),
+                "notification access allowed but not connected by Android for 20 s: the user is told; not when it is connected or not allowed");
+
+        // a company's policy, as Android 12 on (SECRET for every notification when none are shown) and before
+        boolean policy = true;
+        for (int sdk : new int[] {30, 34}) {
+            for (int disabled : new int[] {NotifyRouter.POLICY_NO_NOTIFICATIONS, NotifyRouter.POLICY_NO_CONTENT, 0x7fffffff}) {
+                boolean noneShown = (disabled & NotifyRouter.POLICY_NO_NOTIFICATIONS) != 0;
+                policy &= lock(PRIV, sdk, sdk >= 31 && noneShown ? SECRET : NO, NO, false, NotifyRouter.policyHidesContent(disabled), NotifyRouter.policyShowsNone(disabled)) == NotifyRouter.HIDE_CONTENT;
+            }
+            policy &= lock(PRIV, sdk, NO, NO, false, NotifyRouter.policyHidesContent(2), NotifyRouter.policyShowsNone(2)) == NotifyRouter.SHOW;
+        }
+        check(policy && NotifyRouter.POLICY_NO_NOTIFICATIONS == 4 && NotifyRouter.POLICY_NO_CONTENT == 8,
+                "a company's lock screen policy (no notifications, or no content): the app's name only, on every Android version; its other rules change nothing");
 
         // ---- helpers
         check(Weather.ascii("Z\u00FCrich").equals("Zurich") && Weather.ascii("S\u00E3o Paulo").equals("Sao Paulo") && Weather.ascii("Stra\u00DFburg \u00D8rsted").equals("Strassburg Orsted")
@@ -309,5 +456,145 @@ final class NotifyTests {
         g.reset();
         check(freed.size() == 1 && freed.get(0).equals(LinkGate.NAVIGATION) && g.owner() == null,
                 "the gate reports each real release once with the former owner (queued faces are sent then); not a release by a non-owner, not a link reset");
+    }
+
+    /** The texts one chat, or several, get to the dash. */
+    private static void chats(NotifyRouter.Settings s) {
+        long t = 5_000_000;
+        NotifyRouter r = new NotifyRouter();
+        Note ann = note(CHAT, "Ann", "at the station"), bo = note(CHAT, "Bo", "hello"), cy = note(CHAT, "Cy", "hi");
+        boolean first = r.posted(ann, s, true, t) != null;
+        for (int i = 1; i <= 4; i++) { ann.text = "text " + i; ann.when++; first &= r.posted(ann, s, true, t + i * 1000) == null; }
+        ann.text = "no, at the harbour"; ann.when++;
+        first &= r.posted(ann, s, true, t + 5000) == null && r.posted(ann, s, true, t + 6000) == null;
+        boolean other = r.posted(bo, s, true, t + 9000) != null;        // another chat need not wait, and the 2 s count for both
+        boolean wait = r.dueIn(t + 9000) == 2000 && r.due(true, t + 10_999) == null;
+        Out last = r.due(true, t + 11_000);
+        check(first && other && wait && last != null && last.c.equals("Ann: no, at the harbour") && r.dueIn(t + 11_000) == -1,
+                "quick texts in one chat: the first goes out at once, of the others the latest when 10 s are over, also when another chat writes meanwhile");
+
+        r = new NotifyRouter();
+        ann.text = "one"; ann.when++;
+        r.posted(ann, s, true, t);
+        ann.when++;
+        boolean same = r.posted(ann, s, true, t + 1000) == null && r.dueIn(t + 1000) == -1;
+        ann.text = "two"; ann.when++;
+        r.posted(ann, s, true, t + 2000);
+        ann.text = "one"; ann.when++;
+        same &= r.posted(ann, s, true, t + 3000) == null && r.dueIn(t + 3000) == -1;
+        ann.text = "two"; ann.when++;
+        r.posted(ann, s, true, t + 4000);
+        r.removed(ann.key, s, true, t + 5000);
+        check(same && r.dueIn(t + 5000) == -1, "an update that looks the same on the dash is not sent, nor one the user has dismissed on the phone meanwhile");
+        r.posted(ann, s, true, t + 20_000);
+        ann.text = "three"; ann.when++;
+        r.posted(ann, s, true, t + 21_000);
+        check(r.due(false, t + 31_000) == null && r.dueIn(t + 31_000) == -1, "a waiting text is dropped when the dash disconnects");
+
+        r = new NotifyRouter();
+        r.posted(bo, s, true, t);
+        ann.text = "four"; ann.when++;
+        r.posted(ann, s, true, t + 300);
+        ann.text = "five"; ann.when++;
+        r.posted(ann, s, true, t + 600);
+        Out five = r.due(true, t + 2000);
+        r.posted(note(CHAT, "Dee", "x"), s, true, t + 12_000);
+        ann.text = "six"; ann.when++;
+        r.posted(ann, s, true, t + 12_100);
+        r.posted(cy, s, true, t + 12_200);                            // takes the place of Ann's, whose older text is on the dash
+        Out c = r.due(true, t + 14_000), six = r.due(true, t + 22_100);
+        check(five != null && five.c.equals("Ann: five") && c != null && c.c.equals("Cy: hi") && six != null && six.c.equals("Ann: six"),
+                "a text held for 2 s gives way to a newer one of its chat; pushed out by another chat it still comes, as the dash shows an older one");
+
+        r = new NotifyRouter();
+        r.posted(bo, s, true, t);
+        r.posted(cy, s, true, t + 300);
+        r.removed(bo.key, s, true, t + 400);
+        boolean kept = r.dueIn(t + 400) == 1600;
+        r.removed(cy.key, s, true, t + 500);
+        check(kept && r.dueIn(t + 500) == -1 && r.due(true, t + 2000) == null, "a text held for 2 s is not sent when the user has dismissed it on the phone meanwhile");
+
+        Note group = note(CHAT, "Sunday morning riders and coffee club (3 messages): Ann", "On my way");
+        group.group = "Sunday morning riders and coffee club";
+        Out g = new NotifyRouter().posted(group, s, true, t);
+        Note shortName = note(CHAT, "Riders: Ann", "Hi"), longSender = note(SMS_APP, "Riders: " + "A".repeat(60), "Hi"), both = note(SMS_APP, "R".repeat(60) + ": " + "A".repeat(60), "Hi");
+        shortName.group = longSender.group = "Riders";
+        both.group = "R".repeat(60);
+        Out g2 = new NotifyRouter().posted(shortName, s, true, t), g3 = new NotifyRouter().posted(longSender, s, true, t), g4 = new NotifyRouter().posted(both, s, true, t);
+        check(g.c.equals("Sunday morning riders and coffee cl: Ann: On my way") && g2.c.equals("Riders: Ann: Hi")
+                        && g3.a.equals("Riders: " + "A".repeat(32)) && g4.a.equals("R".repeat(18) + ": " + "A".repeat(20)),
+                "a group chat with a long name: the name is cut, the sender stays (\"" + g.c + "\")");
+
+        long[] times = {100, 200, 300};
+        check(NotifyRouter.messageTime(times, new boolean[] {true, true, false}, 999) == 200 && NotifyRouter.messageTime(times, new boolean[] {true, true, true}, 999) == 300
+                        && NotifyRouter.messageTime(times, new boolean[3], 999) == 999 && NotifyRouter.messageTime(new long[] {0}, new boolean[] {true}, 999) == 999
+                        && NotifyRouter.messageTime(new long[0], new boolean[0], 999) == 999,
+                "a chat's time is that of the last message somebody else wrote: the user's own answer does not make the message before it new");
+    }
+
+    private static boolean stop(Out o) { return o != null && o.callState == Proto.CALL_STOP; }
+
+    /** Ringing notifications that change into something else, a second call, two apps ringing at once. */
+    private static void callChanges(NotifyRouter.Settings s) {
+        long t = 6_000_000;
+        boolean stops = true;
+        for (int i = 0; i < 3; i++) {
+            NotifyRouter r = new NotifyRouter();
+            Note n = ringNote("Ann Example");
+            r.posted(n, s, true, t);
+            n.callType = NotifyRouter.CALL_TYPE_UNKNOWN;
+            if (i == 0) n.category = "";
+            if (i == 1) n.visibility = NotifyRouter.VISIBILITY_SECRET;
+            if (i == 2) { n.category = "missed_call"; n.title = "Missed call"; n.text = "Ann Example"; n.ongoing = false; }
+            stops &= stop(r.posted(n, s, true, t + 4000)) && r.posted(n, s, true, t + 60_000) == null && r.removed(n.key, s, true, t + 70_000) == null;
+        }
+        check(stops, "the ringing notification loses its call category, becomes secret or the missed call's notice: STOP, once, and that notice is not listed again");
+
+        // the same, but the dash has not listed the ring's caller, or the ring is too long ago
+        boolean shown = true;
+        for (int i = 0; i < 3; i++) {
+            NotifyRouter r = new NotifyRouter();
+            Note n = ringNote("Ann Example"), text = note(CHAT, "Bo", "hello");
+            Out in = r.posted(n, s, true, t);
+            if (i != 1) r.notListed(in);
+            long u = t + (i == 1 ? NotifyRouter.RANG_MS : 4000);
+            r.posted(text, s, true, u - 100);                       // the missed call does not wait for the 2 s of a message
+            n.callType = NotifyRouter.CALL_TYPE_UNKNOWN; n.category = "missed_call"; n.title = "Missed call"; n.text = "Ann Example"; n.ongoing = false;
+            shown &= stop(r.posted(n, s, true, u));
+            text.key = "another chat"; text.text = "hi";
+            shown &= r.posted(text, s, true, u + 5) == null && r.dueIn(u + 5) == 0;     // nor gives way to one
+            Out m = r.due(i != 2, u + 20);
+            shown &= i == 2 ? m == null && r.dueIn(u + 20) == -1
+                    : m != null && hex(m).equals(Hex.of(Proto.callState(Proto.CALL_MISSED, "Ann Example"))) && r.dueIn(u + 20) > 0;
+            shown &= r.posted(n, s, true, u + 60_000) == null;
+        }
+        check(shown, "... but when the ring did not list its caller, the missed call follows the STOP at once, and only once; not when the dash is gone");
+
+        NotifyRouter w = new NotifyRouter();
+        Note line = ringNote("Bob Example"), missed = note(DIALER, "Missed call", "Bob Example");
+        missed.category = "missed_call";
+        w.posted(line, s, true, t);
+        line.title = "Ann Example"; line.callType = NotifyRouter.CALL_TYPE_ONGOING;
+        check(stop(w.posted(line, s, true, t + 5000)) && w.posted(missed, s, true, t + 6000) == null,
+                "a second call that is missed during a call, in the same notification: the ring listed its caller, the notice does not again");
+
+        NotifyRouter y = new NotifyRouter();
+        Note style = ringNote("Ann Example"), full = note(CHAT, "Bo", "Incoming");
+        style.category = ""; style.foregroundService = true;
+        full.callType = NotifyRouter.CALL_TYPE_INCOMING; full.fullScreen = true;
+        Out in = y.posted(style, s, true, t);
+        style.callType = NotifyRouter.CALL_TYPE_ONGOING;
+        boolean ended = stop(y.posted(style, s, true, t + 3000));
+        Out in2 = y.posted(full, s, true, t + 9000);
+        full.callType = NotifyRouter.CALL_TYPE_ONGOING;
+        check(in != null && in.callState == Proto.CALL_INCOMING && ended && in2 != null && in2.type == NotifyRouter.CALL && stop(y.posted(full, s, true, t + 12_000))
+                        && NotifyRouter.skipReason(full) != null,
+                "a call by Android's call style without the call category rings on the dash like any other, and is never sent as a message");
+
+        NotifyRouter two = new NotifyRouter();
+        Note a = ringNote("Ann Example"), b = ringNote("Bob Example");
+        boolean rang = two.posted(a, s, true, t) != null && two.posted(b, s, true, t + 1000) != null;
+        boolean quiet = two.posted(a, s, true, t + 2000) == null && two.posted(b, s, true, t + 3000) == null && two.removed(b.key, s, true, t + 4000) == null;
+        check(rang && quiet && stop(two.removed(a.key, s, true, t + 5000)), "two calls ringing at once: each rings once, STOP when the last one ends");
     }
 }

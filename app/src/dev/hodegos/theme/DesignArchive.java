@@ -21,7 +21,8 @@ import java.util.zip.ZipOutputStream;
 public final class DesignArchive {
     private DesignArchive() {}
 
-    public static final String EXT = "hodegos", MIME = "application/zip";
+    /** MIME: the plain "unknown file" type, which ImportActivity accepts; as a zip the file would be offered to zip viewers only. */
+    public static final String EXT = "hodegos", MIME = "application/octet-stream";
     public static final String ENTRY_DESIGN = "design.json", ENTRY_PHOTO = "photo.jpg";
     public static final int MAX_ARCHIVE = 1024 * 1024, MAX_DESIGN = 64 * 1024, MAX_PHOTO = 600 * 1024;
 
@@ -80,18 +81,23 @@ public final class DesignArchive {
                 else if (ENTRY_PHOTO.equals(n) && photo == null) photo = bounded(z, MAX_PHOTO, "the photo");
                 else throw new IOException("unexpected content in the design file");
             }
-        } catch (java.util.zip.ZipException | IllegalArgumentException e) {
+        } catch (java.util.zip.ZipException | java.io.EOFException | IllegalArgumentException e) {
             throw new IOException("the design file is damaged");
         }
         if (design == null) throw new IOException("not a Hodegos design file");
+        java.util.Map<String, Object> m;
+        try { m = Json.parseObject(new String(design, StandardCharsets.UTF_8)); }
+        catch (Json.Error e) { throw new IOException("the design file is damaged"); }
         Imported r = new Imported();
         try {
-            r.spec = ThemeSpec.fromJson(new String(design, StandardCharsets.UTF_8));
+            r.spec = ThemeSpec.fromMap(m);
         } catch (Json.Error e) {
             throw new IOException("cannot read the design: " + e.getMessage());
         }
         r.spec.id = "";
-        boolean wantsPhoto = ThemeSpec.BG_PHOTO.equals(Json.str(Json.obj(Json.parseObject(new String(design, StandardCharsets.UTF_8)), "background"), "mode", ""));
+        // the label is only painted: the dash fills in the digits in its own unit, whatever the sender's dash used
+        if (r.spec.unit.equals("km/h") || r.spec.unit.equals("mph")) r.spec.unit = ThemeSpec.defaultUnit;
+        boolean wantsPhoto = ThemeSpec.BG_PHOTO.equals(Json.str(Json.obj(m, "background"), "mode", ""));
         r.spec.photo = "";
         if (photo != null) {
             if (photo.length < 4 || (photo[0] & 0xFF) != 0xFF || (photo[1] & 0xFF) != 0xD8) throw new IOException("the photo in the design file is not a JPEG");

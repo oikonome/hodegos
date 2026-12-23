@@ -8,6 +8,7 @@ import dev.hodegos.proto.Policy;
 import dev.hodegos.proto.Proto;
 import dev.hodegos.route.GeoUri;
 import dev.hodegos.route.Places;
+import dev.hodegos.route.Preview;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -16,7 +17,7 @@ import java.util.Random;
 /**
  * Self-tests for a running navigation and the Navigate screen: when the dash
  * service calls startForeground, the watch over a navigation without positions, the wake lock's renewal,
- * labels and words handed over by other apps, the area a place search names, the parked scooter never being a
+ * when the route shown before the start is made again, labels and words handed over by other apps, the area a place search names, the parked scooter never being a
  * recent place, the route line's drawing arithmetic, and the navigation controller not carrying a trip's
  * overview into the next one. Made-up places only.
  */
@@ -31,13 +32,18 @@ final class NavUiTests {
     static void run() throws Exception {
         foreground();
         watch();
+        preview();
         names();
         handover();
         searchBox();
         parked();
         routeLine();
         nextTrip();
+        tripWithoutEnd();
+        rerouting();
         renewalLimits();
+        stallAfterRenewal();
+        oldFirmware();
     }
 
     private static void foreground() {
@@ -65,6 +71,19 @@ final class NavUiTests {
         check(Policy.mayTakeLocation(true, false, false) && Policy.mayTakeLocation(true, true, true) && !Policy.mayTakeLocation(false, false, false)
                         && Policy.mayTakeLocation(false, true, false) && !Policy.mayTakeLocation(false, true, true),
                 "location type: with no screen visible only the parked spot with \"all the time\" takes it on, and a type held is left alone");
+        // granted, screenVisible
+        check(Policy.locationSure(true, true) && !Policy.locationSure(true, false) && !Policy.locationSure(false, true),
+                "location type: sure only when Android granted it with a screen visible; one let through at key on in the background is not");
+        // the whole rule on a phone with location allowed "all the time", service started at key on in the background
+        boolean sure = Policy.locationSure(true, false);
+        check(!Policy.navigationMayRead(false, true, 34, sure) && Policy.parkedSpotMayRead(true, 34, sure, true) && !Policy.parkedSpotMayRead(true, 34, sure, false),
+                "\"all the time\" location is for the parked spot only: a navigation with no screen gets nothing through it");
+        sure = Policy.locationSure(true, true);
+        check(Policy.navigationMayRead(false, true, 34, sure) && Policy.parkedSpotMayRead(true, 34, sure, false) && Policy.navigationMayRead(true, false, 34, false),
+                "navigation: positions with the screen off once the service took the type on with a screen visible, and always with a screen");
+        check(!Policy.navigationMayRead(false, false, 34, true) && !Policy.navigationMayRead(false, false, 26, false) && !Policy.parkedSpotMayRead(false, 34, true, true)
+                        && Policy.navigationMayRead(false, true, 28, false) && !Policy.navigationMayRead(false, true, 29, false),
+                "with no dash service and no screen nobody reads the position; before Android 10 a running service is enough");
     }
 
     private static void watch() {
@@ -81,6 +100,8 @@ final class NavUiTests {
         check(!Policy.idleTooLong(0, false) && !Policy.idleTooLong(45 * min - 1, false) && Policy.idleTooLong(45 * min, false) && !Policy.idleTooLong(45 * min, true)
                         && !Policy.idleTooLong(120 * min - 1, true) && Policy.idleTooLong(120 * min, true) && Policy.IDLE_MOVE_M == 100,
                 "standing still: inside a 100 m circle for 45 minutes pauses (2 hours with the dash connected)");
+        check(!Policy.idleMoved(100, 0) && Policy.idleMoved(101, 0) && !Policy.idleMoved(250, 200) && Policy.idleMoved(301, 200) && Policy.idleMoved(111, 10),
+                "... a stray position that says itself it may be 200 m off is no movement at 250 m: a navigation forgotten in the house still pauses");
         long longest = Math.max(Policy.NO_SIGNAL_PAUSE_LINKED_MS, Policy.IDLE_PAUSE_LINKED_MS);
         check(Policy.WAKE_RENEW_MS < Policy.WATCH_ALARM_MS && Policy.WATCH_ALARM_MS < Policy.WAKE_HOLD_MS && !Policy.renewWake(1000, 1000)
                         && !Policy.renewWake(1000 + Policy.WAKE_RENEW_MS - 1, 1000) && Policy.renewWake(1000 + Policy.WAKE_RENEW_MS, 1000)
@@ -93,12 +114,46 @@ final class NavUiTests {
         check(Policy.AUTO_RESUME_MAX_MS == 3 * 60 * min && Policy.autoResume(true, 3 * 60 * min - 1, true, true) && !Policy.autoResume(true, 3 * 60 * min, true, true)
                         && !Policy.autoResume(true, 11 * 60 * min, true, true) && !Policy.pauseExpired(1000 + 11 * 60 * min, 1000),
                 "... and only for 3 hours: an older pause waits for Resume, which has the whole 12");
+        check(Policy.mayAutoResume(true, false, 0) && Policy.mayAutoResume(true, false, 3 * 60 * min - 1) && !Policy.mayAutoResume(true, false, 3 * 60 * min)
+                        && !Policy.mayAutoResume(true, true, 0) && !Policy.mayAutoResume(false, false, 0),
+                "... the dash service stays for a pause for those 3 hours, and not at all for one at the destination, which only Resume takes up");
+        check(Policy.pausedAtDestination(120, 90) && Policy.pausedAtDestination(300, 280) && Policy.pausedAtDestination(2500, 80) && Policy.pausedAtDestination(-1, 150)
+                        && Policy.pausedAtDestination(250, 1000),
+                "a navigation that lost GPS with 300 m or less to go (a garage at the destination) does not lead back there at the next key on");
+        check(!Policy.pausedAtDestination(301, 301) && !Policy.pausedAtDestination(40_000, 25_000) && !Policy.pausedAtDestination(-1, Double.NaN) && !Policy.pausedAtDestination(-1, 5000),
+                "... a pause on the way still goes on by itself, and so does one that never had a position");
+        check(Policy.parkedThere(1000, 1000 + 5 * min) && !Policy.parkedThere(1000, 1000 + 5 * min - 1) && !Policy.parkedThere(0, 60 * min),
+                "key on after five minutes parked at the destination: the navigation still running there is paused, after a short stop it goes on");
+        check(Policy.overAtKeyOn(true, 1000, 1000 + 5 * min) && !Policy.overAtKeyOn(false, 1000, 1000 + 20 * min) && !Policy.overAtKeyOn(true, 0, 60 * min),
+                "... not when the link only dropped while riding past and comes back kilometres on");
+        check(Policy.pausedThere(false, 1000, 1000 + 45 * min) && Policy.pausedThere(true, 0, 60 * min) && !Policy.pausedThere(false, 0, 60 * min)
+                        && !Policy.pausedThere(false, 1000, 1000 + min),
+                "parked at the destination and the phone carried away: the pause that follows waits for Resume too");
         check(Policy.keyTurnedOn(false, true) && !Policy.keyTurnedOn(true, true) && !Policy.keyTurnedOn(true, false) && !Policy.keyTurnedOn(false, false)
                         && !Policy.riding(0) && !Policy.riding(Policy.RIDING_KMH - 1) && Policy.riding(Policy.RIDING_KMH) && Policy.RIDING_KMH >= 5,
                 "a paused navigation is looked at again when the key goes from off to on, and at the first poll that shows the scooter riding");
         String approx = Policy.permissionsVerdict(false, false, true, true);
         check(approx.contains("approximate") && !approx.contains("All allowed"),
                 "setup wizard: with approximate location the closing line says so and is not \"All allowed\"");
+    }
+
+    private static void preview() {
+        check(Preview.again(true, 12_000, 12_010, 9 * 3_600_000L, 10) && Preview.again(true, 45, 60, 0, 10),
+                "preview: \"You are already there\" from an old position is taken back at the first position that is somewhere else");
+        check(!Preview.again(true, 4, 32, 60_000, 10) && !Preview.again(true, 40, 12, 60_000, 10),
+                "preview: ... but not by a few metres of noise at the edge, and not while the phone is still there");
+        check(Preview.again(false, 12_000, 9000, 9 * 3_600_000L, 10) && Preview.again(false, 220, 9000, 30_000, 10),
+                "preview: a route from an old position is made again from where the phone is now");
+        check(!Preview.again(false, 150, 9000, 3_600_000, 10) && !Preview.again(false, 12_000, 9000, 29_999, 10) && !Preview.again(false, 900, 9000, 60_000, 1500),
+                "preview: ... not for a short walk, not more often than every 30 s while riding, not for a vague position");
+        java.util.List<String> none = java.util.Arrays.asList(), one = java.util.Arrays.asList("W95_N40"), two = java.util.Arrays.asList("W95_N40", "W90_N40");
+        check(Preview.mapCame(true, none, one) && Preview.mapCame(true, one, two), "a route that failed for a missing map is made again when a map has come");
+        check(!Preview.mapCame(true, one, one) && !Preview.mapCame(true, two, one) && !Preview.mapCame(false, none, one),
+                "... not while there is no new one, nor for a route that lacks none");
+        check(Preview.keep(false, true) && !Preview.keep(true, true) && !Preview.keep(false, false),
+                "preview: a route made again because the phone moved leaves the old one on the screen and to Start until it is there; changed switches do not");
+        check(Preview.fit(true, true) && Preview.fit(true, false) && Preview.fit(false, false) && !Preview.fit(false, true),
+                "preview: ... and does not pull the map away from where the user moved it");
     }
 
     private static void names() {
@@ -243,6 +298,50 @@ final class NavUiTests {
                 "route line: one point, or a view without a size, draws nothing");
     }
 
+    /** Google Maps while it looks for a new route: a distance left, but no arrival and no time left. */
+    private static void rerouting() throws Exception {
+        List<String> log = new ArrayList<>();
+        Object[] c1 = SelfTest.cleanDash(log);
+        FakeDash fd = (FakeDash) c1[0];
+        Dash dash = (Dash) c1[1];
+        List<String> drawn = java.util.Collections.synchronizedList(new ArrayList<>());
+        NavController.Renderer rend = new NavController.Renderer() {
+            public byte[] turnImage(NavState s) { return SelfTest.fakeImage("TURN", 700); }
+            public byte[] roadImage(String t, int w, int h) { return SelfTest.fakeImage("ROAD:" + t, 300); }
+            public byte[] overallImage(NavState s) { drawn.add(s.eta + "|" + s.remainingDistance); return SelfTest.fakeImage("ALL:" + s.eta + s.remainingDistance, 2100); }
+        };
+        NavController nc = new NavController(new NavController.Host() {
+            public Dash dash() { return dash; }
+            public void log(String m) { synchronized (log) { log.add(m); } }
+            public void onNavChanged() {}
+        }, rend);
+        nc.minIntervalMs = 50; nc.retryMs = 150; nc.keepAliveMs = 300; nc.overallMinIntervalMs = 0;
+        String[][] steps = {{"10:42", "4.5 mi", "Mill Road"}, {null, "5.0 mi", "Rerouting..."}, {"10:44", "4.8 mi", "Harbor Street"}};
+        boolean sent = true;
+        int[] overview = new int[3];
+        for (int i = 0; i < 3; i++) {
+            NavState s = NavState.active(400, null, steps[i][2]);
+            s.eta = steps[i][0]; s.remainingDistance = steps[i][1];
+            nc.update(s);
+            // the turn goes first, the overview in an update of its own
+            byte[] road = SelfTest.fakeImage("ROAD:" + steps[i][2], 300);
+            sent &= SelfTest.waitFor(5000, () -> {
+                int n = fd.navUpdateData.size();
+                if (n == 0) return false;
+                Proto.Nav u = Proto.Nav.parse(fd.navUpdateData.get(n - 1));
+                return u.overallFile != 0 && Arrays.equals(fd.navFiles.get(u.nextRoadFile), road);
+            });
+            Thread.sleep(400);          // a picture that is still on its way
+            overview[i] = Proto.Nav.parse(fd.navUpdateData.get(fd.navUpdateData.size() - 1)).overallFile;
+        }
+        int a = overview[0], b = overview[1], c = overview[2];
+        check(sent && a != 0 && a == b && c != a && drawn.equals(List.of("10:42|4.5 mi", "10:44|4.8 mi")),
+                "a new route is being looked for (no arrival time): the overview in hand stays, and the next one has the new arrival " + drawn);
+        nc.shutdown(5000);
+        dash.close();
+        fd.stop();
+    }
+
     /** A trip's overview picture (arrival time, time and distance left) must not show on the next trip. */
     private static void nextTrip() throws Exception {
         List<String> log = new ArrayList<>();
@@ -273,10 +372,137 @@ final class NavUiTests {
         Proto.Nav n = two ? Proto.Nav.parse(fd.navUpdateData.get(1)) : new Proto.Nav();
         check(one && done && two && Arrays.equals(fd.navFiles.get(n.overallFile), rend.overallImage(second)),
                 "a new navigation right after the last one shows its own overview (arrival 11:30), not the previous trip's");
+        // connected while Maps looks for a route: no times yet, and the first ones do not wait for the 60 s
+        nc.update(NavState.IDLE);
+        boolean idle = SelfTest.waitFor(5000, () -> fd.navDone == 2);
+        NavState third = NavState.active(900, null, "Rerouting...");
+        third.remainingDistance = "9 mi";
+        nc.update(third);
+        boolean untimed = SelfTest.waitFor(5000, () -> overview(fd, rend.overallImage(third)));
+        NavState timed = NavState.active(800, null, "Harbor Street");
+        timed.eta = "12:05"; timed.remainingTime = "15 min"; timed.remainingDistance = "8.9 mi";
+        nc.update(timed);
+        check(idle && untimed && SelfTest.waitFor(5000, () -> overview(fd, rend.overallImage(timed))),
+                "an overview without times gives way at once to the first one that has them");
         nc.shutdown(5000);
         check(fd.problems.isEmpty(), "fake dash saw no protocol problems " + fd.problems);
         dash.close();
         fd.stop();
+    }
+
+    private static NavState trip(int dist, String next, String eta) {
+        NavState s = NavState.active(dist, "Juniper Lane", next);
+        s.eta = eta; s.remainingTime = "12 min"; s.remainingDistance = "4.5 mi";
+        return s;
+    }
+
+    /** Does the first update with this distance show the overview with this arrival time? */
+    private static boolean firstShows(FakeDash fd, int dist, String eta) throws Exception {
+        return SelfTest.waitFor(5000, () -> {
+            synchronized (fd.navUpdateData) { for (byte[] b : fd.navUpdateData) if (Proto.Nav.parse(b).dist == dist) return true; }
+            return false;
+        }) && Arrays.equals(overallOf(fd, dist), SelfTest.fakeImage("ALL:" + eta, 2100));
+    }
+
+    private static byte[] overallOf(FakeDash fd, int dist) {
+        synchronized (fd.navUpdateData) {
+            for (byte[] b : fd.navUpdateData) { Proto.Nav n = Proto.Nav.parse(b); if (n.dist == dist) return fd.navFiles.get(n.overallFile); }
+        }
+        return null;
+    }
+
+    /** The same when the controller never sees the end between two trips: it was busy, or the source says nothing of it. */
+    private static void tripWithoutEnd() throws Exception {
+        List<String> log = new ArrayList<>();
+        Object[] c1 = SelfTest.cleanDash(log);
+        FakeDash fd = (FakeDash) c1[0];
+        Dash dash = (Dash) c1[1];
+        java.util.concurrent.CountDownLatch busy = new java.util.concurrent.CountDownLatch(1), go = new java.util.concurrent.CountDownLatch(1);
+        NavController.Renderer rend = new NavController.Renderer() {
+            public byte[] turnImage(NavState s) { return SelfTest.fakeImage("TURN", 700); }
+            public byte[] roadImage(String t, int w, int h) {
+                if (t.equals("Slow Street")) {
+                    busy.countDown();
+                    try { go.await(); } catch (InterruptedException ignored) {}
+                }
+                return SelfTest.fakeImage("ROAD:" + t, 300);
+            }
+            public byte[] overallImage(NavState s) { return SelfTest.fakeImage("ALL:" + s.eta, 2100); }
+        };
+        NavController nc = new NavController(new NavController.Host() {
+            public Dash dash() { return dash; }
+            public void log(String m) { synchronized (log) { log.add(m); } }
+            public void onNavChanged() {}
+        }, rend);
+        nc.minIntervalMs = 50; nc.retryMs = 150; nc.keepAliveMs = 300;       // overallMinIntervalMs stays at its 60 s
+        nc.update(trip(400, "Old Mill Road", "10:42"));
+        boolean one = firstShows(fd, 400, "10:42");
+        nc.update(trip(300, "Slow Street", "10:42"));
+        busy.await();
+        nc.update(NavState.IDLE);
+        nc.update(trip(900, "Quarry Avenue", "11:30"));
+        go.countDown();
+        check(one && firstShows(fd, 900, "11:30") && fd.navDone == 0,
+                "a navigation that ends and begins again while the controller is busy: the new trip's first update has its own overview");
+        nc.newTrip();
+        Thread.sleep(500);          // the worker comes round (retryMs) before the new trip's first state is there
+        nc.update(trip(1200, "Harbor Street", "12:15"));
+        check(firstShows(fd, 1200, "12:15") && fd.navDone == 0 && nc.tasksOpened == 1,
+                "another destination without an end in between: its own overview at once, and the dash's navigation stays open");
+        nc.update(trip(1100, "Harbor Street", "12:16"));
+        check(firstShows(fd, 1100, "12:15"), "... and on the same trip a new overview still comes once a minute at most");
+        nc.shutdown(5000);
+        check(fd.problems.isEmpty(), "trips without an end: no protocol problems " + fd.problems);
+        dash.close();
+        fd.stop();
+    }
+
+    /** The link stands still during the first upload of a new task: the files arrive late, and EXIST at the next try is no reason to give up images. */
+    private static void stallAfterRenewal() throws Exception {
+        List<String> log = new ArrayList<>();
+        Object[] c1 = SelfTest.cleanDash(log);
+        FakeDash fd = (FakeDash) c1[0];
+        Dash dash = (Dash) c1[1];
+        NavController nc = controller(dash, log);
+        nc.lastFileId = 58;
+        boolean ok = true;
+        for (int i = 0; i < 6; i++) ok &= send(nc, fd, "Road " + i);
+        dash.link.timeoutMs = 150;
+        boolean[] stalled = {false};
+        fd.watcher = new FakeDash.Watcher() {       // on the dash's reader thread; from the new task on, an id it holds is answered EXIST
+            public void command(Proto.Cmd c) {
+                if (c.id != Proto.FILE_DATA || stalled[0]) return;
+                stalled[0] = true;
+                try { Thread.sleep(420); } catch (InterruptedException ignored) {}      // the end of the files is under way meanwhile
+            }
+            public void file(int location, int task, byte[] ident, byte[] data) { fd.existNavIds.add(dev.hodegos.proto.Hex.u16(ident, 0)); }
+        };
+        ok &= send(nc, fd, "Road 6");
+        Proto.Nav n = Proto.Nav.parse(fd.navUpdateData.get(fd.navUpdateData.size() - 1));
+        check(ok && stalled[0] && nc.tasksRenewed == 1 && fd.navExistAnswers == 3 && !nc.newImagesOff()
+                        && Arrays.equals(fd.navFiles.get(n.nextTurnFile), SelfTest.fakeImage("TURN", 700)) && Arrays.equals(fd.navFiles.get(n.nextRoadFile), SelfTest.fakeImage("ROAD:Road 6", 300)),
+                "a stall in the first upload of a new task: the images go out again under other ids, and new ones stay on (" + fd.navExistAnswers + " EXIST)");
+        nc.shutdown(5000);
+        check(fd.problems.isEmpty(), "stall after a renewal: no protocol problems " + fd.problems);
+        dash.close();
+        fd.stop();
+    }
+
+    private static byte[] sync(int fw, int protocol, int hw) {
+        byte[] s = new byte[0x27];
+        s[1] = (byte) fw; s[5] = (byte) protocol; s[6] = (byte) hw;
+        return s;
+    }
+
+    private static void oldFirmware() {
+        check(Dash.oldFirmware(sync(3, 0, 0)) && !Dash.oldFirmware(sync(4, 0, 0)) && !Dash.oldFirmware(sync(3, 0x20, 0)) && !Dash.oldFirmware(sync(3, 0, 1)) && !Dash.oldFirmware(new byte[5]),
+                "a failed connect names the dash's firmware when it is a first-generation dash below 4.0, and only then");
+    }
+
+    /** The dash shows this overview picture now. */
+    private static boolean overview(FakeDash fd, byte[] image) {
+        int n = fd.navUpdateData.size();
+        return n > 0 && Arrays.equals(fd.navFiles.get(Proto.Nav.parse(fd.navUpdateData.get(n - 1)).overallFile), image);
     }
 
     private static NavController controller(Dash dash, List<String> log) {

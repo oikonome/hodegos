@@ -58,13 +58,27 @@ final class ColorPicker {
         hex.setId(View.generateViewId());
         field.setContentDescription("Color area: drag to set how strong and how bright the color is. With a screen reader, use the ready colors or the hex code below.");
         hue.setContentDescription("Hue bar: drag to set the hue. With a screen reader, use the ready colors or the hex code below.");
-        sample.setContentDescription("The chosen color");
+        View[] cells = new View[READY.length];
         boolean[] quiet = {false};
+        // "Use color" only with a whole hex code: a half-typed one would give the color from before
+        AlertDialog[] dlg = {null};
+        java.util.function.Consumer<Boolean> whole = ok -> {
+            if (dlg[0] == null) return;
+            dlg[0].getButton(AlertDialog.BUTTON_POSITIVE).setEnabled(ok);
+            dlg[0].getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(ok ? Ui.ACCENT : Ui.HINT);
+        };
         Runnable sync = () -> {
             int c = Color.HSVToColor(hsv);
             sample.setBackground(Ui.shape(a, c, 12, 0x66FFFFFF));
+            sample.setContentDescription(String.format(Locale.US, "The chosen color, #%06X", c & 0xFFFFFF));
+            for (int i = 0; i < cells.length; i++) {        // compared as sync makes colors: the way through HSV may round
+                float[] h = new float[3];
+                Color.colorToHSV(READY[i], h);
+                Ui.choice(cells[i], READY_NAMES[i], Color.HSVToColor(h) == c);
+            }
             field.invalidate();
             hue.invalidate();
+            whole.accept(true);
             if (!quiet[0]) {
                 quiet[0] = true;
                 hex.setText(String.format(Locale.US, "#%06X", c & 0xFFFFFF));
@@ -80,7 +94,7 @@ final class ColorPicker {
                 if (quiet[0]) return;
                 String t = e.toString().trim();
                 if (!t.startsWith("#")) t = "#" + t;
-                if (!t.matches("#[0-9a-fA-F]{6}")) return;
+                if (!t.matches("#[0-9a-fA-F]{6}")) { whole.accept(false); return; }
                 Color.colorToHSV(ThemeSpec.parseColor(t, Color.WHITE), hsv);
                 quiet[0] = true;
                 sync.run();
@@ -100,8 +114,7 @@ final class ColorPicker {
             dp.gravity = android.view.Gravity.CENTER;
             cell.addView(dot, dp);
             cell.setClickable(true);
-            cell.setFocusable(true);
-            cell.setContentDescription(READY_NAMES[i]);
+            cells[i] = cell;
             cell.setBackground(new android.graphics.drawable.RippleDrawable(android.content.res.ColorStateList.valueOf(0x33FFFFFF), null, Ui.shape(a, Color.WHITE, 999, 0)));
             cell.setOnClickListener(x -> { Color.colorToHSV(c, hsv); sync.run(); });
             ready.addView(cell, new LinearLayout.LayoutParams(Ui.dp(a, 48), Ui.dp(a, 48)));
@@ -132,7 +145,8 @@ final class ColorPicker {
                 .create();
         d.show();
         if (d.getWindow() != null) d.getWindow().setBackgroundDrawable(Ui.shape(a, Ui.CARD, 24, Ui.STROKE));
-        d.getButton(AlertDialog.BUTTON_POSITIVE).setTextColor(Ui.ACCENT);
+        dlg[0] = d;
+        whole.accept(true);
         d.getButton(AlertDialog.BUTTON_NEGATIVE).setTextColor(Ui.DIM);
     }
 

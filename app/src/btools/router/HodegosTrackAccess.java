@@ -46,5 +46,28 @@ public final class HodegosTrackAccess {
         return t == null || t.nodes == null || i < 0 || i >= t.nodes.size() ? "" : tags(t.nodes.get(i).message);
     }
 
+    /**
+     * The ways that go on from track point i: the one the route takes first, then every other one that may be
+     * ridden from there (none when nothing is known of the point). For each its OSM tags go into "tags" and its
+     * angle to the road ridden into "turns" (degrees, right positive).
+     */
+    public static void waysFrom(OsmTrack t, int i, java.util.List<String> tags, java.util.List<Float> turns) {
+        if (t == null || t.nodes == null || i <= 0 || i >= t.nodes.size() - 1) return;
+        OsmPathElement at = t.nodes.get(i);
+        MessageData taken = t.nodes.get(i + 1).message;
+        OsmTrack.OsmPathElementHolder h = t.getFromDetourMap(at.getIdFromPos());
+        if (taken == null || h == null) return;
+        tags.add(tags(taken));
+        turns.add(taken.turnangle);
+        for (; h != null; h = h.nextHolder) {
+            // back along the other way to its first piece, the one that begins at the point (as OsmTrack.startSection does)
+            OsmPathElement e = h.node;
+            while (e != null && e.origin != null && (e.origin.getILat() != at.getILat() || e.origin.getILon() != at.getILon())) e = e.origin;
+            if (e == null || e.origin == null || e.message == null || e.message.isBadOneway()) continue;
+            tags.add(tags(e.message));
+            turns.add(e.message.turnangle);
+        }
+    }
+
     private static String tags(MessageData m) { return m == null || m.wayKeyValues == null ? "" : m.wayKeyValues; }
 }

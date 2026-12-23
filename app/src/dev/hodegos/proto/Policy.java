@@ -23,6 +23,14 @@ public final class Policy {
     /** While Android refuses to start the dash service, a navigation update asks again at most this often. */
     public static final long START_RETRY_MS = 60_000;
 
+    /** Android connects an allowed notification listener within seconds, after a crash of the app within about ten. */
+    public static final long LISTENER_SILENT_MS = 20_000;
+
+    /** Tell the user to switch notification access off and on? It is allowed, but Android has left the listener unconnected this long. */
+    public static boolean listenerSilent(boolean connected, boolean allowed, long msSinceNoticed) {
+        return allowed && !connected && msSinceNoticed >= LISTENER_SILENT_MS;
+    }
+
     // ---------------------------------------------------------------- setup wizard
 
     /** After the user was sent to a system dialog or settings page, the wizard looks this often, for this long, whether what it shows has changed. */
@@ -108,7 +116,7 @@ public final class Policy {
     /**
      * Should the dash service stop now? Yes once the dash has been away for REST_AFTER_MS (idleMs: since it was
      * last connected or last gave a sign of life), unless a screen of the app is visible or something still
-     * needs the service (busy: a pairing, a connect the user asked for, a navigation of the app's own).
+     * needs the service (busy: a pairing, a connect the user asked for, a navigation of the app's own that runs or can still go on by itself).
      * The dash's Bluetooth link coming up at key on starts the service again.
      */
     public static boolean rest(long idleMs, boolean screenVisible, boolean busy) {
@@ -122,6 +130,19 @@ public final class Policy {
      */
     public static long autoAlarmDelayMs(long timerDelayMs, boolean screenVisible, long capMs) {
         return !screenVisible && timerDelayMs >= capMs ? Math.max(timerDelayMs, ALARM_CAPPED_MIN_MS) : timerDelayMs;
+    }
+
+    /**
+     * The alarm behind the auto-connect timer's next tick, -1 = none. While a try can do something (tryUseful), as
+     * {@link #autoAlarmDelayMs}. While it cannot (Bluetooth off, "Disconnect", the dash not paired) nothing needs to
+     * wake the phone but the look whether the service may stop: one alarm at that moment (toRestMs from now), or the
+     * service and its notice would stay for as long as the phone sleeps. That moment already past with a screen
+     * visible: the next tick, for the phone may be locked before it.
+     */
+    public static long tickAlarmMs(boolean tryUseful, long timerDelayMs, boolean screenVisible, long capMs, long toRestMs) {
+        if (tryUseful) return autoAlarmDelayMs(timerDelayMs, screenVisible, capMs);
+        if (toRestMs > 0) return Math.max(timerDelayMs, toRestMs);
+        return screenVisible ? timerDelayMs : -1;
     }
 
     /**
@@ -139,6 +160,15 @@ public final class Policy {
      */
     public static boolean mayRetryStart(boolean startErrorSet, long now, long lastTryAt) {
         return !startErrorSet || lastTryAt == 0 || now - lastTryAt >= START_RETRY_MS;
+    }
+
+    /**
+     * The start error is set to what it was (now = was). Is the notification about a failed start to be taken away
+     * all the same? Once per process, when there is no error: Android keeps the notification an earlier process
+     * of the app left, and this process does not know of it.
+     */
+    public static boolean startNoticeStale(String was, String now, boolean clearedBefore) {
+        return now.isEmpty() && was.isEmpty() && !clearedBefore;
     }
 
     // ---------------------------------------------------------------- foreground service and location type
@@ -167,6 +197,30 @@ public final class Policy {
      */
     public static boolean wantsLocation(boolean parkedSpot, boolean navigation, boolean screenVisible, boolean holdsLocation) {
         return parkedSpot || (navigation && (screenVisible || holdsLocation));
+    }
+
+    /**
+     * Is the type "location" a sure one: will Android go on handing out positions with no screen visible, also without
+     * the "all the time" permission? Only when the service got it (granted) while a screen of the app was visible. A
+     * call from the background that Android let pass (up to 13, or because "all the time" is allowed) is not.
+     */
+    public static boolean locationSure(boolean granted, boolean screenVisible) { return granted && screenVisible; }
+
+    /** Android 10 is the first that asks for the type "location" (and has "all the time"); before it a running service is enough. */
+    private static final int SDK_LOCATION_TYPE = 29;
+
+    /**
+     * May a navigation use the phone's position now? With a screen visible, or while the dash service runs and
+     * holds the type "location" for sure ({@link #locationSure}). There is no parameter for "all the time" on purpose:
+     * that permission is for the parked spot only.
+     */
+    public static boolean navigationMayRead(boolean screenVisible, boolean serviceRuns, int sdk, boolean locationSure) {
+        return screenVisible || (serviceRuns && (sdk < SDK_LOCATION_TYPE || locationSure));
+    }
+
+    /** The same for the parked spot, with no screen visible: here location allowed "all the time" (always) counts too. */
+    public static boolean parkedSpotMayRead(boolean serviceRuns, int sdk, boolean locationSure, boolean always) {
+        return serviceRuns && (always || navigationMayRead(false, true, sdk, locationSure));
     }
 
     /**
@@ -208,7 +262,10 @@ public final class Policy {
      * WATCH_ALARM_MS later: should the watch stand still all the same, the alarm wakes the phone and runs it.
      */
     public static final long WAKE_HOLD_MS = 30 * 60_000L, WAKE_RENEW_MS = 5 * 60_000L, WATCH_ALARM_MS = 10 * 60_000L;
-    /** With no screen and no dash service that keeps its positions coming, a navigation is paused after this (the user may be in the phone's Location settings). */
+    /**
+     * With no screen and no dash service that keeps its positions coming, a navigation is paused after this (the user
+     * may be in the phone's Location settings). Until then it gets no positions either.
+     */
     public static final long NO_BACKGROUND_GRACE_MS = 2 * 60_000L;
     public static final int GPS_OK = 0, GPS_WAITING = 1, GPS_WAITING_DASH = 2, GPS_PAUSE = 3;
 
@@ -224,6 +281,12 @@ public final class Policy {
 
     /** Has the navigation stood still for too long? msSinceMoved = since the position last left the IDLE_MOVE_M circle. */
     public static boolean idleTooLong(long msSinceMoved, boolean linked) { return msSinceMoved >= (linked ? IDLE_PAUSE_LINKED_MS : IDLE_PAUSE_MS); }
+
+    /**
+     * Has the phone left the IDLE_MOVE_M circle? Only when the distance is more than the position itself may be off
+     * (accuracyM, 0 = not given): a stray position in a house must not start the count again all night.
+     */
+    public static boolean idleMoved(double distanceM, double accuracyM) { return distanceM > IDLE_MOVE_M + Math.max(0, accuracyM); }
 
     /** Take the wake lock again? lastAt = when it was last taken (same clock as now). */
     public static boolean renewWake(long now, long lastAt) { return now - lastAt >= WAKE_RENEW_MS; }
@@ -245,6 +308,41 @@ public final class Policy {
         return paused && pausedForMs < AUTO_RESUME_MAX_MS && (screenVisible || serviceLocation);
     }
 
+    /**
+     * Can a paused navigation still go on by itself, now or later? Only so long does the dash service stay for it
+     * ({@link #rest}): a pause that waits for "Resume" needs no service. there = {@link #pausedThere} at the pause.
+     */
+    public static boolean mayAutoResume(boolean paused, boolean there, long pausedForMs) {
+        return paused && !there && pausedForMs < AUTO_RESUME_MAX_MS;
+    }
+
+    /** A navigation paused with no more than this to go was over: the rider had parked (a garage hides the last metres from the GPS). */
+    public static final double PAUSED_THERE_M = 300;
+
+    /**
+     * Was the navigation over in all but name when it paused? Then it does not go on by itself at the next key on,
+     * which would lead the rider back to the place just left; Resume still takes it up. routeLeftM = metres of
+     * route left, below 0 with no route; directM = from the last position to the destination, NaN with none.
+     */
+    public static boolean pausedAtDestination(double routeLeftM, double directM) {
+        return (routeLeftM >= 0 && routeLeftM <= PAUSED_THERE_M) || directM <= PAUSED_THERE_M;
+    }
+
+    /** Key off this long with the destination all but reached: the rider was there (a gate or a red light is shorter). */
+    public static final long PARKED_THERE_MS = 5 * 60_000L;
+
+    /** Was the rider parked at the destination? thereAt = the key-off time (elapsed-time clock) when {@link #pausedAtDestination} held then, else 0. */
+    public static boolean parkedThere(long thereAt, long now) { return thereAt != 0 && now - thereAt >= PARKED_THERE_MS; }
+
+    /**
+     * Key on: is a navigation that still runs over? Only with the last position still there (thereNow): thereAt
+     * is also set by a link that drops with the key on, and that rider may have gone past and be far on by now.
+     */
+    public static boolean overAtKeyOn(boolean thereNow, long thereAt, long now) { return thereNow && parkedThere(thereAt, now); }
+
+    /** At the pause: only Resume takes it up again. The phone may have walked away from the scooter parked there. */
+    public static boolean pausedThere(boolean thereNow, long thereAt, long now) { return thereNow || parkedThere(thereAt, now); }
+
     /** The riding poll's speed (km/h) from which the scooter is clearly riding, not being pushed or a sensor twitch. */
     public static final int RIDING_KMH = 10;
 
@@ -263,5 +361,19 @@ public final class Policy {
     public static long downloadWaitMs(long notBeforeMs, long nowMs, long maxMs) {
         long left = notBeforeMs - nowMs;
         return notBeforeMs <= 0 || left <= 0 || left > maxMs ? 0 : left;
+    }
+
+    /** Can the user give notification access at all? Android 8 to 10 refuse it on phones with little memory (Android Go). */
+    public static boolean notificationAccessPossible(int sdk, boolean lowRam) { return sdk > 29 || !lowRam; }
+
+    /**
+     * "Blink the lights" with no dash connected: what stands in the way, "" when trying again near the scooter can
+     * help. The first thing to do about it is named.
+     */
+    public static String blinkBlocked(boolean dashSaved, boolean quit, boolean bluetoothOff, boolean disconnected) {
+        return !dashSaved ? "No dash paired. Pair it from the home screen."
+                : quit ? "Hodegos is stopped. Start it from the home screen."
+                : bluetoothOff ? "Bluetooth is off. Turn it on and try again."
+                : disconnected ? "Disconnected. Connect from the home screen." : "";
     }
 }

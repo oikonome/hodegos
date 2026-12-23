@@ -3,6 +3,7 @@ package dev.hodegos;
 import android.content.ComponentName;
 import android.content.Context;
 import android.content.SharedPreferences;
+import dev.hodegos.notify.NotifyRouter;
 import dev.hodegos.theme.ThemeSpec;
 import java.util.Arrays;
 import java.util.HashSet;
@@ -74,6 +75,7 @@ final class Config {
         fahrenheit = temp == 1;
         ThemeSpec.defaultUnit = miles ? "mph" : "km/h";
         ThemeRenderer.fahrenheit = fahrenheit;
+        Faces.adoptUnit(c);
     }
 
     /** True when the dash's units have been read at least once (else they are a guess from the phone's region). */
@@ -107,6 +109,9 @@ final class Config {
         }
         return new HashSet<>(d);
     }
+
+    /** How many apps the user finds ticked in "Choose apps". */
+    static int forwardedAppCount(Context c) { return NotifyRouter.appsChosen(forwardedApps(c), NotificationRouter.defaultSmsPackage(c)); }
 
     static void setForwardedApps(Context c, Set<String> pkgs) { p(c).edit().putStringSet(FWD_APP_LIST, new HashSet<>(pkgs)).apply(); }
 

@@ -27,6 +27,7 @@ import dev.hodegos.nav.NavState;
 import dev.hodegos.proto.Backoff;
 import dev.hodegos.proto.Dash;
 import dev.hodegos.proto.LinkGate;
+import dev.hodegos.proto.LinkUps;
 import dev.hodegos.proto.Policy;
 import dev.hodegos.proto.Proto;
 import java.io.IOException;
@@ -50,7 +51,8 @@ import java.util.function.Consumer;
  * Owns the link to the dash, as a foreground service so it survives the screens going to the background
  * (Google Maps is in front while riding): connect / close, auto-connect to the saved dash, clock sync at
  * connect (in the opening exchange), cached dash state, the navigation controller, queued face uploads at
- * connect and the weather feed (at connect and every 30 minutes while connected).
+ * connect and the weather feed (at connect and every 30 minutes while connected, also while the phone sleeps:
+ * {@link #weatherAlarm}).
  *
  * Auto-connect: one try when the dash's Bluetooth link comes up (key on; {@link AclReceiver}, also when
  * the app is not running), when the app is opened, when Bluetooth is switched on, and on a timer that backs
@@ -60,7 +62,8 @@ import java.util.function.Consumer;
  * alarm ({@link AutoAlarmReceiver}) that runs the try when the executor did not (at the longest wait and
  * with no screen visible, no sooner than 15 minutes later). Only a dash the phone is
  * paired with is tried, never while the user is pairing in the app and never while a connect the user asked
- * for is waiting its turn; a saved dash that is no longer paired is said so ({@link #savedDashUnpaired}).
+ * for is waiting its turn; a saved dash that is no longer paired, or that no longer knows this phone, is said so
+ * ({@link #savedDashUnpaired}, {@link #savedDashForgotPhone}).
  * A connect the user asks for tries five times and takes over from an automatic try
  * that is in the way. After "Disconnect" nothing connects until the user chooses Connect again.
  *
@@ -82,8 +85,8 @@ import java.util.function.Consumer;
  * its screens is visible or while it runs a foreground service of the type "location" that came to the
  * foreground while the app was allowed to see the position. So this service asks for the types
  * connectedDevice and location together when (and only when) the feature is on and location is allowed, and
- * falls back to connectedDevice alone whenever Android refuses the pair (it does, with a SecurityException,
- * when the service is started in the background, e.g. by the key-on broadcast after the app was closed):
+ * falls back to connectedDevice alone whenever Android refuses the pair (Android 14 and later do, with a SecurityException,
+ * when the service is started in the background without "all the time", e.g. by the key-on broadcast after the app was closed):
  * the link to the dash never depends on the position. Each time one of the app's screens becomes visible the
  * pair is asked for again, which is when Android grants it; it then holds until the service stops.
  *
@@ -108,10 +111,13 @@ import java.util.function.Consumer;
 public final class DashService extends Service {
     static final String TAG = "Hodegos";
     static final String ACTION_QUIT = "dev.hodegos.action.QUIT", ACTION_CONNECT = "dev.hodegos.action.CONNECT",
-            ACTION_DASH_UP = "dev.hodegos.action.DASH_UP", ACTION_AUTO_ALARM = "dev.hodegos.action.AUTO_ALARM";
+            ACTION_DASH_UP = "dev.hodegos.action.DASH_UP", ACTION_AUTO_ALARM = "dev.hodegos.action.AUTO_ALARM",
+            ACTION_WEATHER_ALARM = "dev.hodegos.action.WEATHER_ALARM";
     static final String ACTION_NAV_STOP = "dev.hodegos.action.NAV_STOP";
     private static final String EXTRA_ADDRESS = "address", EXTRA_DELAY = "delay_ms", EXTRA_PROMISED = "promised";
     private static final String CHANNEL = "link";
+    /** BluetoothDevice's constant of API 36, written out so that the app also compiles with an older SDK. */
+    private static final String ACTION_KEY_MISSING = "android.bluetooth.device.action.KEY_MISSING";
     private static final int NOTIFICATION_ID = 1;
     /** What Home shows when Android did not let the service start or go to the foreground. */
     static final String START_FAILED = "Hodegos could not start. Open the app";
@@ -121,13 +127,13 @@ public final class DashService extends Service {
     /**
      * The alarm behind the auto-connect timer: set this long after the timer's own time (so the timer wins
      * while the phone is awake) and never sooner than ALARM_MIN_MS from now; the phone is kept awake for at
-     * most AUTO_WAKE_MS for the try an alarm starts. A pairing that never reports its end stops holding
-     * auto-connect off after PAIRING_HOLD_MS; after a bond it is held off PAIRED_HOLD_MS more, until the
-     * connect that follows is queued.
+     * most AUTO_WAKE_MS for the try an alarm starts, and for one that follows an event (key on) in seconds.
+     * A pairing that never reports its end stops holding auto-connect off after PAIRING_HOLD_MS; after a bond
+     * it is held off PAIRED_HOLD_MS more, until the connect that follows is queued.
      */
     private static final long ALARM_SLACK_MS = 3000, ALARM_MIN_MS = 10_000, AUTO_WAKE_MS = 45_000;
     static final long PAIRING_HOLD_MS = 90_000, PAIRED_HOLD_MS = 5000;
-    private static final int ALARM_REQUEST = 3;
+    private static final int ALARM_REQUEST = 3, WEATHER_ALARM_REQUEST = 6;
 
     interface Listener {
         /** Connection, dash state or navigation changed. Any thread: go to the UI thread before touching views, settings or the package manager. */
@@ -136,6 +142,8 @@ public final class DashService extends Service {
 
     private static final CopyOnWriteArrayList<Listener> listeners = new CopyOnWriteArrayList<>();
     private static volatile DashService instance;
+    /** Address of a device the user picked that does not look like a dash: saved as the dash once a connect to it has worked. */
+    static volatile String saveWhenConnected;
     /** Name of the dash bonded by a scan in this app run. */
     static volatile String pairedName;
     /** Why the service is not running although it should be ("" = no problem). */
@@ -204,9 +212,15 @@ public final class DashService extends Service {
                     if (first != null) {
                         // short wait: the ring is sent right behind it, and a dash that is slow to answer this
                         // one must not hold the caller screen back for 5 s
-                        Proto.Cmd f = d.request(first, dev.hodegos.notify.NotifyRouter.BEFORE_TIMEOUT_MS);
-                        listed = f != null && f.status() == Proto.ST_OK;
-                        logLine("dash: caller to the notification list -> " + (f == null ? "no answer" : Proto.statusName(f.status())));
+                        String went;
+                        try {
+                            Proto.Cmd f = d.request(first, dev.hodegos.notify.NotifyRouter.BEFORE_TIMEOUT_MS);
+                            listed = f != null && f.status() == Proto.ST_OK;
+                            went = f == null ? "no answer" : Proto.statusName(f.status());
+                        } catch (IOException e) {       // the link stood still: the ring goes out behind it all the same
+                            went = e.getMessage();
+                        }
+                        logLine("dash: caller to the notification list -> " + went);
                     }
                     Proto.Cmd r = d.request(o.command(), 5000);
                     // with the key off the dash shows nothing and answers INVALID_STATE: expected, not a fault
@@ -248,10 +262,14 @@ public final class DashService extends Service {
     /** "" or why the service could not start (for the status card on Home). */
     static String startError() { return startError; }
 
-    private static final int NOTIFICATION_START_FAILED = 2;
+    private static final int NOTIFICATION_START_FAILED = 2, NOTIFICATION_RESTRICTED = 3;
+    /** This process has taken the notification away once, or shown it itself. */
+    private static volatile boolean startNoticeCleared;
 
     private static void setStartError(Context c, String e) {
-        if (e.equals(startError)) return;
+        boolean same = e.equals(startError), stale = Policy.startNoticeStale(startError, e, startNoticeCleared);
+        if (same && !stale) return;
+        startNoticeCleared = true;
         startError = e;
         // The app is in the background when this happens, so Home cannot say it now: an ordinary notification
         // does (if notifications are allowed), and goes away when the service runs.
@@ -269,7 +287,23 @@ public final class DashService extends Service {
         } catch (RuntimeException x) {
             Log.w(TAG, "start notice: " + x);
         }
-        notifyState();
+        if (!same) notifyState();
+    }
+
+    /** Key on with battery use set to "Restricted": say what to change, with a button to the app's page in the phone's settings; or take that away. */
+    private static void restrictedNotice(Context c, boolean show) {
+        try {
+            NotificationManager nm = c.getSystemService(NotificationManager.class);
+            if (!show) { nm.cancel(NOTIFICATION_RESTRICTED); return; }
+            channel(nm);
+            PendingIntent open = PendingIntent.getActivity(c, 7, Perms.appSettings(c).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            nm.notify(NOTIFICATION_RESTRICTED, new Notification.Builder(c, CHANNEL).setSmallIcon(R.drawable.ic_stat).setContentTitle("Hodegos")
+                    .setContentText(Perms.RESTRICTED).setStyle(new Notification.BigTextStyle().bigText(Perms.RESTRICTED)).setContentIntent(open)
+                    .addAction(new Notification.Action.Builder(null, "Open settings", open).build()).setAutoCancel(true).setOnlyAlertOnce(true).build());
+        } catch (RuntimeException e) {
+            Log.w(TAG, "battery notice: " + e);
+        }
     }
 
     private static void channel(NotificationManager nm) {
@@ -321,6 +355,7 @@ public final class DashService extends Service {
         try { Osm.stop(); } catch (RuntimeException e) { Log.w(TAG, "stop: " + e); }
         Config.setUserQuit(c, true);
         setStartError(c.getApplicationContext(), "");
+        restrictedNotice(c, false);
         cancelAutoAlarm(c);
         try { c.getApplicationContext().stopService(new Intent(c.getApplicationContext(), DashService.class)); }
         catch (RuntimeException e) { Log.w(TAG, "stop: " + e); }
@@ -353,7 +388,23 @@ public final class DashService extends Service {
         if (pairingNow()) return;       // that link is the pairing's own: the connect follows 3 s after the bond
         DashService s = instance;
         if (s != null) { s.onDashLinkUp(); return; }
-        launch(c, new Intent(c.getApplicationContext(), DashService.class).setAction(ACTION_DASH_UP));
+        // Android keeps the phone awake only for the broadcast: from here on until the try has run (autoTick), we do
+        holdAutoWake(c, true);
+        if (!launch(c, new Intent(c.getApplicationContext(), DashService.class).setAction(ACTION_DASH_UP))) holdAutoWake(c, false);
+        restrictedNotice(c, Perms.backgroundRestricted(c));     // Android drops that start without an error then
+    }
+
+    /**
+     * A new version of the app was installed ({@link UpdateReceiver}). Android ended the service for it and does not
+     * bring it back, and with the key on no new Bluetooth link would: start it again, as key on does. With no dash in
+     * reach it stops by itself after {@link Policy#REST_AFTER_MS}.
+     */
+    static void appUpdated(Context c) {
+        String addr = Config.lastDash(c);
+        if (addr == null || !Config.flag(c, Config.SETUP_DONE) || Config.userQuit(c) || Config.userDisconnected(c) || !hasBtPermission(c)) return;
+        if (!Boolean.TRUE.equals(bluetoothOn(c)) || savedDashUnpaired(c)) return;
+        logLine("app updated: starting again");
+        start(c);
     }
 
     /**
@@ -384,6 +435,34 @@ public final class DashService extends Service {
             return false;
         }
     }
+
+    /**
+     * Address of the saved dash when Android has said that the dash no longer knows this phone (null: not said).
+     * Android 16 and later keep the pairing on the phone then, and only the user can remove it: until that is done
+     * a scan cannot pair again. In memory only: Android says it again at the next try.
+     */
+    private static volatile String forgotPhone;
+
+    /** The dash with this address does not know this phone any more, and the phone still has its pairing. */
+    static boolean dashForgotPhone(Context c, String addr) {
+        if (addr == null || !addr.equals(forgotPhone)) return false;
+        try {
+            if (!hasBtPermission(c) || pairingNow()) return false;
+            BluetoothManager m = (BluetoothManager) c.getApplicationContext().getSystemService(BLUETOOTH_SERVICE);
+            BluetoothAdapter a = m == null ? null : m.getAdapter();
+            if (a == null || !a.isEnabled()) return false;
+            if (a.getRemoteDevice(addr).getBondState() == BluetoothDevice.BOND_BONDED) return true;
+        } catch (RuntimeException e) {
+            return false;
+        }
+        forgotPhone = null;         // the pairing is gone from the phone too: from here on it is an ordinary unpaired dash
+        return false;
+    }
+
+    static boolean savedDashForgotPhone(Context c) { return dashForgotPhone(c, Config.lastDash(c)); }
+
+    /** This dash knows the phone (paired just now, or connected): what Android said before is over. */
+    static void knowsPhone(String addr) { if (addr != null && addr.equals(forgotPhone)) forgotPhone = null; }
 
     static boolean pairingNow() {
         long until = pairingUntil;
@@ -432,8 +511,27 @@ public final class DashService extends Service {
         s.onAutoAlarm();
     }
 
+    /**
+     * The alarm behind the next weather update (inexact, one at a time): the timers of the regular update and of a
+     * new try stand still while the phone sleeps in a pocket. inMs &lt; 0 = none. Set by every update.
+     */
+    static void weatherAlarm(Context c, long inMs) {
+        try {
+            Context app = c.getApplicationContext();
+            AlarmManager am = app.getSystemService(AlarmManager.class);
+            if (am == null) return;
+            PendingIntent p = PendingIntent.getBroadcast(app, WEATHER_ALARM_REQUEST, new Intent(app, AutoAlarmReceiver.class).setAction(ACTION_WEATHER_ALARM),
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            if (inMs < 0) am.cancel(p);
+            else am.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, SystemClock.elapsedRealtime() + inMs + ALARM_SLACK_MS, p);
+        } catch (RuntimeException e) {
+            Log.w(TAG, "weather alarm: " + e);
+        }
+    }
+
     /** One of the app's screens came to the front: if the dash is not connected, look for it now instead of at the next timer tick. */
     static void appInForeground(Context c) {
+        if (!Perms.backgroundRestricted(c)) restrictedNotice(c, false);
         DashService s = instance;
         if (s == null) {        // stopped itself while the dash was away: a screen in front starts it again, unless the user quit
             try {
@@ -445,7 +543,8 @@ public final class DashService extends Service {
         try { s.matchLocationType(); }      // the service may have been started in the background, without the "location" type
         catch (RuntimeException e) { Log.w(TAG, "location type: " + e); }
         if (s.dash != null || s.attempt != null) return;
-        s.linkUpKicks = 0;
+        if (savedDashForgotPhone(c)) return;        // a try at every screen would bring Android's own message up each time
+        s.linkUps.reset();
         s.kickAuto(300);
     }
 
@@ -482,16 +581,17 @@ public final class DashService extends Service {
      */
     static boolean locationInBackground() {
         DashService s = instance;
-        return s != null && (Build.VERSION.SDK_INT < 29 || s.fgLocationSure || ParkedSpot.hasAlways(s));
+        return s != null && Policy.parkedSpotMayRead(true, Build.VERSION.SDK_INT, s.fgLocationSure, ParkedSpot.hasAlways(s));
     }
 
     /**
      * For a navigation: true when the running service gets positions with no screen visible and without the "all the
      * time" permission (it took the "location" type on while a screen was visible, or Android is older than 10).
+     * The rule itself is {@link Policy#navigationMayRead}.
      */
     static boolean locationForNavigation() {
         DashService s = instance;
-        return s != null && (Build.VERSION.SDK_INT < 29 || s.fgLocationSure);
+        return Policy.navigationMayRead(false, s != null, Build.VERSION.SDK_INT, s != null && s.fgLocationSure);
     }
 
     /**
@@ -529,6 +629,14 @@ public final class DashService extends Service {
         }
     }
 
+    /** The OpenStreetMap navigation that is running gives way to another: called after its last state and before the new one's first. */
+    static void navNewTrip() {
+        synchronized (NAV_LOCK) {
+            DashService svc = instance;
+            if (svc != null) svc.nav.newTrip();
+        }
+    }
+
     /** Around every state handed to the navigation controller; taken before the controller's own lock. */
     private static final Object NAV_LOCK = new Object();
 
@@ -563,7 +671,7 @@ public final class DashService extends Service {
 
     private static PowerManager.WakeLock autoWake;  // guarded by the class
 
-    /** Keep the processor awake for the auto-connect try an alarm started (at most AUTO_WAKE_MS), or let it go. */
+    /** Keep the processor awake for an auto-connect try that comes in a few seconds or now (at most AUTO_WAKE_MS), or let it go. */
     private static synchronized void holdAutoWake(Context c, boolean hold) {
         try {
             if (!hold) {
@@ -608,15 +716,17 @@ public final class DashService extends Service {
     private final Object autoLock = new Object(), connLock = new Object();
     private ScheduledFuture<?> autoNext;            // guarded by autoLock
     private int kicks;                              // guarded by autoLock
+    /** The next tick was asked for by an event (kickAuto), not by the timer. */
+    private boolean eventTry;                       // guarded by autoLock
     private volatile Dash dash;
     private volatile String dashAddress;
     private volatile Attempt attempt;
     /** Connects the user asked for that are waiting (their delay, or their turn) or running: auto-connect keeps out of their way. */
     private final AtomicInteger manualQueued = new AtomicInteger();
-    /** When the last connect try ended, and how many "dash link is up" events started a try since the last connect that worked. */
-    private volatile long attemptEndedAt, linkUpKicksSince;
-    private volatile int linkUpKicks;
-    private static final int LINK_UP_KICKS_MAX = 3;
+    /** When the last connect try ended. */
+    private volatile long attemptEndedAt;
+    /** What a "dash link is up" event leads to. */
+    private final LinkUps linkUps = new LinkUps();
     private volatile boolean ready, destroyed, autoTrying, findBusy;
     /** startForeground has succeeded in this instance: Android has its notification. */
     private volatile boolean inForeground;
@@ -634,7 +744,7 @@ public final class DashService extends Service {
     /** A start that promised a foreground service arrived and the service could not go to the foreground yet. */
     private boolean owesForeground;
     private volatile String status = "Not connected";
-    private BroadcastReceiver btStateRx;
+    private BroadcastReceiver btStateRx, clockRx, bondRx;
     private NavController nav;
     private boolean shownConnected, shownUnpaired;      // guarded by notificationLock
     private String shownNav = "";                       // guarded by notificationLock
@@ -654,9 +764,9 @@ public final class DashService extends Service {
 
         void cancel() {
             cancelled = true;
-            bt.close();                 // ends a socket connect in progress at once
             Dash d = dash;
-            if (d != null) d.close();   // ends the sync / opening exchange
+            if (d != null) d.close();   // ends the sync / opening exchange; closes the socket without waiting for a stuck one
+            else bt.close();            // ends a socket connect in progress at once
         }
     }
 
@@ -666,6 +776,7 @@ public final class DashService extends Service {
     public void onCreate() {
         super.onCreate();
         rested = false;
+        forgotPhone = null;     // the dash may have been paired again while nobody listened; Android says it again at the next try
         // The notification before anything else that can fail: a start from the background has promised Android
         // a foreground service, and the app is ended if that promise is not kept. Where Android does not allow
         // it (restarted in the background) this fails quietly and onStartCommand deals with it.
@@ -744,8 +855,17 @@ public final class DashService extends Service {
         synchronized (autoLock) { if (autoNext != null) autoNext.cancel(false); }
         autoTimer.shutdownNow();
         cancelAutoAlarm(this);
+        weatherAlarm(this, -1);
         holdAutoWake(this, false);
         if (btStateRx != null) try { unregisterReceiver(btStateRx); } catch (Exception ignored) {}
+        if (clockRx != null) try { unregisterReceiver(clockRx); } catch (Exception ignored) {}
+        if (bondRx != null) try { unregisterReceiver(bondRx); } catch (Exception ignored) {}
+        // Android took the service's notice away when it stopped; one that a link thread posted between that and
+        // "destroyed" would stay for good
+        synchronized (notificationLock) {
+            try { if (instance == null) getSystemService(NotificationManager.class).cancel(NOTIFICATION_ID); }
+            catch (RuntimeException e) { Log.w(TAG, "notification: " + e); }
+        }
         // without this service Android hands out no positions in the background: a navigation that is still
         // running (this was not Quit) is paused once no screen is left either
         try { Osm.serviceGone(); } catch (RuntimeException e) { Log.w(TAG, "stop: " + e); }
@@ -827,12 +947,13 @@ public final class DashService extends Service {
      * promised Android a foreground service: then the call without the type is made, as the promise needs.
      */
     private boolean goForeground(boolean say) {
+        boolean wasSure = fgLocationSure;
         try {
             synchronized (notificationLock) {
                 Notification n;
                 try {
                     shownConnected = isConnected();
-                    shownUnpaired = !shownConnected && savedDashUnpaired(this);
+                    shownUnpaired = !shownConnected && (savedDashUnpaired(this) || savedDashForgotPhone(this));
                     String[] nav = Osm.notificationLines();
                     shownNav = nav == null ? "" : nav[0] + "\n" + nav[1];
                     n = notification(shownConnected, shownUnpaired, nav);
@@ -859,13 +980,14 @@ public final class DashService extends Service {
                     } else {
                         if (!loc) startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
                         fgLocation = loc;
-                        // a call from the background that Android let pass (up to 13, or "all the time" is allowed) does not count as sure
-                        fgLocationSure = loc && App.screenVisible();
+                        fgLocationSure = Policy.locationSure(loc, App.screenVisible());
                     }
                 } else startForeground(NOTIFICATION_ID, n);
                 inForeground = true;
             }
             owesForeground = false;
+            // lost with no screen visible: a navigation has nothing left that gives it positions, as when the last screen goes
+            if (wasSure && !fgLocationSure) Osm.screensGone();
             return true;
         } catch (RuntimeException e) {      // permission revoked, or a start from the background the system does not allow
             if (say) logLine("cannot run in the foreground: " + e.getMessage());
@@ -891,7 +1013,7 @@ public final class DashService extends Service {
 
     /**
      * Main thread. Drops the "location" type when it should not be there any more (the user switched the parked
-     * spot off), and takes it on when it should be and was not yet taken on with a screen visible. Taking it on
+     * spot off, or the navigation ended), and takes it on when it should be and was not yet taken on with a screen visible. Taking it on
      * is done by starting the service again from the screen, which leads to startForeground in onStartCommand
      * (a screen is visible and the type is not sure yet, so the start makes the call):
      * Android 11 decides at the start of a service whether it may see the position, Android 12 and later look
@@ -899,7 +1021,7 @@ public final class DashService extends Service {
      * connectedDevice alone, and the next screen tries again.
      */
     private void matchLocationType() {
-        if (Build.VERSION.SDK_INT < 29 || destroyed) return;
+        if (Build.VERSION.SDK_INT < 29 || destroyed || Config.userQuit(this)) return;      // after Quit nothing may start it again
         if (!wantsLocationType()) {
             if (fgLocation) goForeground(false);
             return;
@@ -917,7 +1039,7 @@ public final class DashService extends Service {
     /** Not synchronized on the service: this runs on the link's reader thread. */
     private void refreshNotification() {
         synchronized (notificationLock) {
-            boolean c = isConnected(), u = !c && savedDashUnpaired(this);
+            boolean c = isConnected(), u = !c && (savedDashUnpaired(this) || savedDashForgotPhone(this));
             boolean same = c == shownConnected && u == shownUnpaired;
             String[] nav = Osm.notificationLines();
             String navKey = nav == null ? "" : nav[0] + "\n" + nav[1];
@@ -942,6 +1064,9 @@ public final class DashService extends Service {
 
     /** A connect is under way (socket, sync or opening exchange). */
     boolean isConnecting() { return attempt != null || (dash != null && !ready); }
+
+    /** A connect the user asked for is waiting its turn, or any connect is under way. */
+    boolean connectPending() { return manualQueued.get() > 0 || isConnecting(); }
 
     NavController nav() { return nav; }
 
@@ -989,6 +1114,7 @@ public final class DashService extends Service {
             boolean turnedOn = Policy.keyTurnedOn(keyWasOn, true);
             keyWasOn = keyOnSeen = true;
             parkedAtKeyOff = false;
+            if (turnedOn) Osm.keyOn();
             if (turnedOn) resumePausedNav();        // the link may have stayed up through the stop: key on is the ride going on
             return;
         }
@@ -996,6 +1122,7 @@ public final class DashService extends Service {
         if (!keyWasOn) return;
         keyWasOn = false;
         parkedAtKeyOff = true;
+        Osm.keyOff();
         ParkedSpot.record(this, DashService::notifyState);
     }
 
@@ -1165,8 +1292,13 @@ public final class DashService extends Service {
                 attemptEndedAt = android.os.SystemClock.elapsedRealtime();
             }
             autoBackoff.reset();
-            linkUpKicks = 0;
-            cancelAutoAlarm(this);          // connected: nothing to wake the phone for
+            linkUps.reset();
+            knowsPhone(addr);
+            cancelAutoAlarm(this);          // connected: no try to wake the phone for
+            if (addr.equals(saveWhenConnected)) {
+                saveWhenConnected = null;
+                Config.setLastDash(this, addr);
+            }
             Config.p(this).edit().putLong(Config.LAST_CONNECT_AT, System.currentTimeMillis()).apply();
             onState();
             nav.poke();                     // navigation was running when the link came (back) up: show it now
@@ -1198,11 +1330,15 @@ public final class DashService extends Service {
         Config.setUserDisconnected(this, true);
         synchronized (autoLock) { if (autoNext != null) autoNext.cancel(false); }      // nothing looks for the dash until Connect
         cancelAutoAlarm(this);
+        holdAutoWake(this, false);
         Attempt a = attempt;
         if (a != null) a.cancel();
         Dash cur = dash;
         if (cur != null) cur.close();
-        else setStatus("Disconnected (tap Connect)");
+        else {
+            setStatus("Disconnected (tap Connect)");
+            scheduleAuto(Policy.REST_AFTER_MS);     // no try, only the look whether to stop (with a link up, closed() sets it)
+        }
         refreshNotification();
     }
 
@@ -1227,14 +1363,19 @@ public final class DashService extends Service {
                 Attempt a = attempt;
                 if (a != null && a.dash == which) a.dropWhy = why;
             }
+            idleSince = SystemClock.elapsedRealtime();      // before dash = null: a tick right now must not take the ride for idle time
             dash = null;
             dashAddress = null;
             ready = false;
+            weatherAlarm(this, -1);
             // Parked spot: a link that was up is gone. If the key was on during it and the spot was not already
             // saved at key off (the better moment), save it now. A link that only ever saw the key off (it came
             // up again after parking, or the service was restarted then) saves nothing: the phone is walking away
             // from a spot that is already right. Queued only; a failure there never comes back here.
-            if (wasUp && dev.hodegos.geo.Parking.saveAtDrop(keyOnSeen, parkedAtKeyOff)) ParkedSpot.record(this, DashService::notifyState);
+            if (wasUp && dev.hodegos.geo.Parking.saveAtDrop(keyOnSeen, parkedAtKeyOff)) {
+                Osm.keyOff();
+                ParkedSpot.record(this, DashService::notifyState);
+            }
             keyWasOn = false;
             keyOnSeen = false;
             parkedAtKeyOff = false;
@@ -1247,7 +1388,6 @@ public final class DashService extends Service {
             try { byUser = Config.userDisconnected(this); } catch (RuntimeException ignored) {}
             status = byUser ? "Disconnected (tap Connect)" : "Not connected (" + why + ")";
             refreshNotification();
-            idleSince = SystemClock.elapsedRealtime();
             // closed by the user: no timer runs, so one tick is set for the moment the service may stop
             if (!destroyed && byUser) scheduleAuto(Policy.REST_AFTER_MS + 1000);
             // A link that worked dropped: look again soon (a glitch), then the timer backs off (key off).
@@ -1276,6 +1416,26 @@ public final class DashService extends Service {
             }
         };
         registerReceiver(btStateRx, new IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED));
+        clockRx = new BroadcastReceiver() {     // the phone's clock or time zone was set: the dash's clock follows
+            @Override public void onReceive(Context c, Intent i) {
+                Dash d = dash;
+                if (d != null && isConnected()) d.sendClock();
+            }
+        };
+        IntentFilter clock = new IntentFilter(Intent.ACTION_TIME_CHANGED);
+        clock.addAction(Intent.ACTION_TIMEZONE_CHANGED);
+        registerReceiver(clockRx, clock);
+        if (Build.VERSION.SDK_INT >= 36) {
+            bondRx = new BroadcastReceiver() {
+                @Override public void onReceive(Context c, Intent i) {
+                    try { bondNews(i); }
+                    catch (RuntimeException e) { Log.w(TAG, "pairing state: " + e); }
+                }
+            };
+            IntentFilter bond = new IntentFilter(ACTION_KEY_MISSING);
+            bond.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED);
+            registerReceiver(bondRx, bond, Context.RECEIVER_EXPORTED);      // Bluetooth is an app of its own, not "the system"
+        }
         kickAuto(2000);
         autoTimer.scheduleWithFixedDelay(() -> {
             try { if (isConnected()) WeatherFeed.refresh(this, false); }
@@ -1283,12 +1443,30 @@ public final class DashService extends Service {
         }, WeatherFeed.PERIOD_MS, WeatherFeed.PERIOD_MS, TimeUnit.MILLISECONDS);
     }
 
+    /** Android 16+: the saved dash no longer knows this phone, or its pairing on the phone changed. Main thread. */
+    private void bondNews(Intent i) {
+        BluetoothDevice d = i.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE);
+        String addr = d == null ? null : d.getAddress();
+        if (addr == null || !addr.equals(Config.lastDash(this))) return;
+        if (!ACTION_KEY_MISSING.equals(i.getAction())) knowsPhone(addr);     // removed or made anew: a new start
+        else if (!isConnected() && !addr.equals(forgotPhone)) {
+            forgotPhone = addr;
+            logLine("the dash no longer knows this phone: it has to be paired again");
+        }
+        refreshNotification();
+        notifyState();
+    }
+
     /** Something says the dash may be reachable now: try in delayMs and start the waiting times over. */
     private void kickAuto(long delayMs) {
         synchronized (autoLock) {
             autoBackoff.reset();
             kicks++;
+            eventTry = true;
             idleSince = SystemClock.elapsedRealtime();
+            // The timer stands still while the phone sleeps and the alarm behind it comes 13 s from now at the
+            // earliest: for these few seconds and the try itself the phone stays awake (autoTick lets it go).
+            if (!destroyed && alarmUseful()) holdAutoWake(this, true);
             scheduleAuto(delayMs);
         }
     }
@@ -1312,13 +1490,15 @@ public final class DashService extends Service {
             catch (RejectedExecutionException ignored) { return; }      // service is stopping
             // The executor's clock stands still while the phone sleeps: an alarm runs the tick if it has not
             // by then. Not while a try could do nothing anyway (Bluetooth off, no dash chosen, the dash not paired
-            // any more): then nothing needs to wake the phone, and switching Bluetooth on, choosing or pairing a
-            // dash starts the timer again.
+            // any more, or not knowing this phone): switching Bluetooth on, choosing or pairing a dash starts the timer again. Then only one
+            // alarm is set, for the moment the service may stop (Policy.tickAlarmMs).
             // Once the timer waits its longest (every 5 min) and no screen is visible, the alarm is set no sooner
             // than 15 minutes ahead (Policy.autoAlarmDelayMs): each tick the timer does run moves it on, so on a
             // sleeping phone, where the timer stands still, a try wakes it at most every 15 minutes. That is
             // enough for a backup: key on is seen by the manifest receiver (AclReceiver), which is the main way in.
-            if (alarmUseful()) setAutoAlarm(this, Policy.autoAlarmDelayMs(delayMs, App.screenVisible(), AUTO_RETRY_MS[AUTO_RETRY_MS.length - 1]));
+            long alarm = Policy.tickAlarmMs(alarmUseful() && !savedDashForgotPhone(this), delayMs, App.screenVisible(), AUTO_RETRY_MS[AUTO_RETRY_MS.length - 1],
+                    Policy.REST_AFTER_MS - (SystemClock.elapsedRealtime() - idleSince));
+            if (alarm >= 0) setAutoAlarm(this, alarm);
             else cancelAutoAlarm(this);
         }
     }
@@ -1347,15 +1527,33 @@ public final class DashService extends Service {
 
     private void autoTick() {
         int before;
-        synchronized (autoLock) { before = kicks; }
+        // The look whether to stop comes before the try: the try takes up to a quarter of a minute, and the Bluetooth
+        // link it may bring up for a moment would start a service that has just stopped again.
+        boolean stop, event;
+        synchronized (autoLock) {
+            before = kicks;
+            event = eventTry;
+            eventTry = false;
+            stop = !destroyed && restNow();
+            if (stop) holdAutoWake(this, false);        // under the lock: a kick right after this one takes it again
+        }
+        if (stop) return;
         try {
-            tryAutoConnect();
+            // a dash that no longer knows this phone is tried at an event (key on), in case it does after all, and not
+            // on the timer: each try may bring up Android's own message about it
+            if (event || !savedDashForgotPhone(this)) tryAutoConnect();
         } catch (Throwable t) {             // never let the timer die
             Log.w(TAG, "auto-connect: " + t);
         }
         try {
             synchronized (autoLock) {
+                long again = linkUps.tryEnded(SystemClock.elapsedRealtime(), isConnected() || kicks != before);
                 if (destroyed || kicks != before) return;       // something asked for an early try meanwhile: that one is scheduled
+                if (again >= 0 && !Config.userDisconnected(this)) {
+                    logLine("dash Bluetooth link came up during the try: trying again");
+                    kickAuto(again);
+                    return;
+                }
                 if (restNow()) return;
                 // connected: closed() starts the timer again. Disconnected by the user: Connect does (a connect
                 // that fails calls ensureAuto, one that works ends in closed() one day).
@@ -1370,7 +1568,9 @@ public final class DashService extends Service {
                 }
             }
         } finally {
-            holdAutoWake(this, false);      // held when an alarm started this tick
+            boolean another;
+            synchronized (autoLock) { another = kicks != before; }
+            if (!another) holdAutoWake(this, false);        // else it is held for the try that comes next
         }
     }
 
@@ -1382,17 +1582,26 @@ public final class DashService extends Service {
     private boolean restNow() {
         if (resting || isConnected() || dash != null || attempt != null || autoTrying) return false;
         boolean busy = pairingNow() || manualQueued.get() > 0;
-        busy |= Osm.active() || Osm.paused();
+        busy |= Osm.active() || Osm.mayAutoResume();       // a pause that waits for Resume needs no service
         if (!Policy.rest(SystemClock.elapsedRealtime() - idleSince, App.screenVisible(), busy)) return false;
         resting = true;
         rested = true;
         logLine("no dash for " + Policy.REST_AFTER_MS / 60_000 + " minutes: stopping until key on");
         cancelAutoAlarm(this);
+        final int decidedAt = kicks;
         new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {
             try {
                 if (destroyed) return;
-                // a screen or a connect that came in between keeps the service
-                if (isConnected() || attempt != null || App.screenVisible()) { resting = false; rested = false; ensureAuto(); return; }
+                // a screen, a connect or the key that came in between keeps the service
+                boolean kicked;
+                synchronized (autoLock) { kicked = kicks != decidedAt; }
+                if (kicked || isConnected() || attempt != null || App.screenVisible()) {
+                    resting = false;
+                    rested = false;
+                    // the tick that decided may not have returned yet, so not ensureAuto(): it would take that one for the next
+                    if (!kicked) scheduleAuto(nextAutoDelay());
+                    return;
+                }
                 stopSafely();
             } catch (RuntimeException e) {
                 Log.w(TAG, "rest: " + e);
@@ -1401,18 +1610,20 @@ public final class DashService extends Service {
         return true;
     }
 
-    /** The saved dash's Bluetooth link came up. Our own connect brings it up too: that one is not news. */
+    /** The saved dash's Bluetooth link came up: the key, or the echo of our own connect ({@link LinkUps}). */
     private void onDashLinkUp() {
-        if (destroyed || dash != null || attempt != null || autoTrying) return;
-        if (pairingNow() || manualQueued.get() > 0) return;     // the user's own connect is on its way
-        long now = android.os.SystemClock.elapsedRealtime();
-        // Our own try brings that link up as well, and the broadcast may arrive just after the try has failed:
-        // answering it with another try would go round in circles with a dash that is in range but refuses.
-        if (attemptEndedAt != 0 && now - attemptEndedAt < 3000) return;
-        if (now - linkUpKicksSince > 10 * 60_000L) { linkUpKicks = 0; linkUpKicksSince = now; }
-        if (++linkUpKicks > LINK_UP_KICKS_MAX) return;      // the timer goes on at its own pace
-        logLine("dash Bluetooth link is up: connecting");
-        kickAuto(1500);
+        if (destroyed || pairingNow() || manualQueued.get() > 0) return;     // the user's own connect is on its way
+        synchronized (autoLock) {       // autoTick asks linkUps with it held, after its try: the event is seen by one of the two
+            Attempt a = attempt;
+            boolean auto = autoTrying || a != null && a.auto;
+            if (!auto && (dash != null || a != null)) return;
+            long now = SystemClock.elapsedRealtime(), ended = attemptEndedAt;
+            // Our own try brings that link up as well, and the broadcast may arrive just after the try has failed
+            long in = linkUps.up(now, auto, ended == 0 ? -1 : now - ended);
+            if (in < 0) return;         // looked at when the try has ended, or often enough: the timer goes on at its own pace
+            logLine("dash Bluetooth link is up: connecting");
+            kickAuto(in);
+        }
     }
 
     private void tryAutoConnect() {
@@ -1461,8 +1672,16 @@ public final class DashService extends Service {
             try {
                 Dash d = dash;
                 if (d == null || !isConnected()) { progress.accept(NOT_CONNECTED_FIND); return; }
-                Proto.Cmd r = d.request(Proto.pulseLight(true), 5000);
-                if (r == null) { progress.accept("No answer from the dash."); return; }
+                Proto.Cmd r = null;
+                String failed = "No answer from the dash.";
+                try { r = d.request(Proto.pulseLight(true), 5000); }
+                catch (IOException e) { failed = "Could not reach the dash: " + e.getMessage(); }
+                if (r == null) {
+                    progress.accept(failed);
+                    d.lightsOffAfterAll();
+                    progress.accept(failed);        // again: a tap meanwhile did nothing but show "Asking the dash"
+                    return;
+                }
                 String st = Proto.statusName(r.status());
                 logLine("find my scooter: " + st);
                 if (r.status() == Proto.ST_INVALID_STATE) {

@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.hodegos" android:versionCode="35" android:versionName="0.35">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.hodegos" android:versionCode="36" android:versionName="0.36">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
@@ -16,9 +16,9 @@
     <!-- "Wi-Fi only" for map downloads: is the connection metered, is there one at all. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-    <!-- Held while a file transfer or a navigation task is open on the link, during a try to connect and while the
-         parked spot is being saved; always with a time limit. Also while an offline navigation runs or a map
-         download is copied into place. -->
+    <!-- Held while a file transfer or a navigation task is open on the link, during a try to connect, during a
+         weather update an alarm started and while the parked spot is being saved; always with a time limit. Also
+         while an offline navigation runs or a map download is copied into place. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <!-- Internet: the forecast request and the city search of Open-Meteo (weather), the offline maps the user
          downloads (from the store the app came from), and the phone's own place search; nothing else.
@@ -49,18 +49,22 @@
     <application android:name=".App" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:label="@string/app_name" android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:allowBackup="false" android:fullBackupContent="@xml/backup_rules" android:dataExtractionRules="@xml/data_extraction_rules"
         android:enableOnBackInvokedCallback="false">
+        <!-- A new font or display size builds Home again: its texts take their size when they are made. -->
         <activity android:name=".HomeActivity" android:exported="true" android:screenOrientation="portrait"
-            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|fontScale|density|locale|layoutDirection">
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|locale|layoutDirection">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <activity android:name=".SetupWizardActivity" android:exported="false" android:screenOrientation="portrait" />
+        <!-- Large screens turn all the same (Android 16): a pairing under way and a photo half placed are kept. -->
+        <activity android:name=".SetupWizardActivity" android:exported="false" android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation" />
         <activity android:name=".SettingsActivity" android:exported="false" android:screenOrientation="portrait" />
         <activity android:name=".DashScreensActivity" android:exported="false" android:screenOrientation="portrait" />
         <activity android:name=".ThemeEditorActivity" android:exported="false" android:screenOrientation="portrait" android:windowSoftInputMode="adjustResize" />
-        <activity android:name=".PhotoCropActivity" android:exported="false" android:screenOrientation="portrait" />
+        <activity android:name=".PhotoCropActivity" android:exported="false" android:screenOrientation="portrait"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation" />
         <activity android:name=".InfoActivity" android:exported="false" android:screenOrientation="portrait" />
         <activity android:name=".ReportActivity" android:exported="false" android:screenOrientation="portrait" android:windowSoftInputMode="adjustResize" />
         <activity android:name=".FindActivity" android:exported="false" android:screenOrientation="portrait" />
@@ -90,7 +94,8 @@
              show their name in the address, so the plain "unknown file" type is accepted too. No screenOrientation
              here: Android 8.0 ends an app whose translucent activity asks for a fixed orientation. -->
         <activity android:name=".ImportActivity" android:exported="true" android:label="@string/import_label"
-            android:theme="@android:style/Theme.Translucent.NoTitleBar" android:excludeFromRecents="true" android:taskAffinity="">
+            android:theme="@android:style/Theme.Translucent.NoTitleBar" android:excludeFromRecents="true" android:taskAffinity=""
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|fontScale|density|locale|layoutDirection">
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
@@ -140,7 +145,13 @@
                 <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
             </intent-filter>
         </receiver>
-        <!-- The inexact alarm behind the auto-connect timer (which stands still while the phone sleeps). The app's own alarm only. -->
+        <!-- A new version was installed, perhaps with the key on: Android ended the dash service for it, this starts it again. -->
+        <receiver android:name=".UpdateReceiver" android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
+        <!-- The inexact alarms behind the auto-connect and the weather timer (which stand still while the phone sleeps). The app's own alarm only. -->
         <receiver android:name=".AutoAlarmReceiver" android:exported="false" />
         <!-- "Stop" of the "Navigation paused" notification, also when the app is no longer running. The app's own notification only. -->
         <receiver android:name=".NavStopReceiver" android:exported="false" />

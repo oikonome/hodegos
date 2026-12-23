@@ -16,9 +16,14 @@ import java.util.List;
  * sessions (app seq 0x00-0x7F, dash 0x80-0xFF). The dash takes control and file frames interleaved on
  * one counter (each data frame takes the next number, whichever session it belongs to), so the session byte
  * only routes the payload to a command stream. Frames from both sessions are queued FIFO; one data frame is in flight at a time;
- * 3 s timeout, one resend with the same seq, then the frame fails (seq is not advanced).
- * Three frames failing like that in a row close the link (nothing is sent differently: the socket is closed
- * so that the app reconnects instead of talking to a dash that is gone).
+ * 3 s timeout, one resend with the same seq, then the frame fails for its sender (seq is not advanced).
+ * A frame that failed is still on its way: the stream loses nothing, so the dash may take and acknowledge it
+ * later. It therefore keeps its number and its place, and is sent again every timeout, until that
+ * acknowledgement comes; the frames behind it wait. (Another payload under the same number would be taken for a
+ * repeat and dropped by the dash, while the late acknowledgement would count for it here.)
+ * Three failures in a row (a frame failing, or two more timeouts while others wait behind it) close the link,
+ * so that the app reconnects instead of talking to a dash that is gone. A write that never returns (the dash stopped
+ * reading, the radio link is still up) stops the thread that counts those: whoever waits for a frame looks at that.
  *
  * Receive side: frames may be split across reads or packed several per read. A data frame is acked with
  * an ACK-only frame (seq = our current unsent seq, session 0). A duplicate (same seq as the last one)
@@ -39,7 +44,7 @@ public final class Link {
     }
 
     public int timeoutMs = 3000, syncRetryMs = 5000, syncTries = 3;
-    /** This many data frames in a row that the dash never acknowledged (each after its resend): the link is dead and is closed. */
+    /** This many times in a row two timeouts without an acknowledgement, with something to send: the link is dead and is closed. */
     public static final int DEAD_AFTER_FAILED_FRAMES = 3;
     private final Watchdog unacked = new Watchdog(DEAD_AFTER_FAILED_FRAMES);
     /** The sync body is 0x27 bytes; anything far larger is not a sync reply. */
@@ -52,6 +57,10 @@ public final class Link {
     private final Object lock = new Object(), writeLock = new Object();
     private volatile boolean running;
     private boolean closedReported;
+    /** When the write that is running now began, 0 = none. */
+    private volatile long writingSince;
+    /** close() waits this long for the transport to close, then goes on without it. */
+    private static final long CLOSE_WAIT_MS = 2000;
 
     // sequence state (guarded by lock)
     private int txSeq = 0, ackIndex = 0, lastRx = 0, expectedRx = 0x80;
@@ -77,6 +86,8 @@ public final class Link {
         final byte[] payload;
         int seq;
         boolean retried, done, ok;
+        /** Timeouts since it failed while other frames waited behind it. */
+        int heldUp;
         Out(int session, byte[] payload) { this.session = session; this.payload = payload; }
     }
 
@@ -96,9 +107,9 @@ public final class Link {
         for (int i = 0; i < syncTries && running; i++) {
             write(new byte[]{0x05, 0, 0, 0, 0});
             synchronized (lock) {
-                long end = System.currentTimeMillis() + syncRetryMs;
+                long end = Mono.ms() + syncRetryMs;
                 while (syncReply == null && running) {
-                    long w = end - System.currentTimeMillis();
+                    long w = end - Mono.ms();
                     if (w <= 0) break;
                     try { lock.wait(w); } catch (InterruptedException e) { throw new IOException(e); }
                 }
@@ -119,7 +130,7 @@ public final class Link {
 
     public void close(String why) {
         running = false;
-        transport.close();
+        closeTransport();
         synchronized (lock) {
             if (inflight != null) { inflight.done = true; inflight = null; }
             for (Out o : queue) o.done = true;
@@ -132,20 +143,40 @@ public final class Link {
         catch (RuntimeException e) { /* a listener error must not kill the thread that noticed the link is gone */ }
     }
 
+    /** On a thread of its own: closing a socket that is stuck may hang, and the caller (perhaps the main thread) must not. */
+    private void closeTransport() {
+        Thread t = new Thread(() -> {
+            try { transport.close(); }
+            catch (RuntimeException e) { /* the link is over all the same */ }
+        }, "hodegos-close");
+        t.setDaemon(true);
+        t.start();
+        try { t.join(CLOSE_WAIT_MS); } catch (InterruptedException e) { Thread.currentThread().interrupt(); }
+    }
+
+    /** Has one write been running for as long as it takes to call a silent dash dead? */
+    private boolean writeStuck() {
+        long since = writingSince;
+        return since != 0 && Mono.ms() - since > 2L * timeoutMs * DEAD_AFTER_FAILED_FRAMES;
+    }
+
     // ---------------------------------------------------------------- sending
 
     /** Send one link payload on a session; blocks until the dash acks it. */
     public void sendPayload(int session, byte[] payload) throws IOException {
         if (payload.length == 0 || payload.length > Proto.MAX_PAYLOAD) throw new IOException("bad payload size " + payload.length);
         Out o = new Out(session, payload);
+        boolean stuck = false;
         synchronized (lock) {
             if (!running) throw new IOException("not connected");
             queue.add(o);
             lock.notifyAll();
-            while (!o.done) {
-                try { lock.wait(); } catch (InterruptedException e) { throw new IOException(e); }
+            while (!o.done && !stuck) {
+                try { lock.wait(1000); } catch (InterruptedException e) { throw new IOException(e); }
+                stuck = !o.done && writeStuck();
             }
         }
+        if (stuck) close("the dash stopped reading");       // outside the lock, as in sendLoop
         if (!o.ok) throw new IOException(running ? "dash did not ack frame (2 timeouts)" : "disconnected");
     }
 
@@ -184,24 +215,26 @@ public final class Link {
             byte[] toWrite = null;
             boolean dead = false;
             synchronized (lock) {
-                long now = System.currentTimeMillis();
+                long now = Mono.ms();
                 if (inflight != null) {
                     if (now >= deadline) {
                         if (!inflight.retried) {
                             inflight.retried = true;
-                            resends++;
                             listener.onEvent(String.format("no ack for seq %02x, resending", inflight.seq));
-                            toWrite = Frame.encode(inflight.seq, ackIndex, inflight.session, inflight.payload);
-                            deadline = now + timeoutMs;
-                        } else {
+                        } else if (!inflight.done) {        // its sender hears of it; the frame keeps its number (class comment)
                             failures++;
                             listener.onEvent(String.format("seq %02x failed after resend", inflight.seq));
                             inflight.done = true;
-                            inflight.ok = false;
-                            inflight = null;
                             lock.notifyAll();
                             dead = unacked.fail();
-                            if (!dead) continue;
+                        } else if (!queue.isEmpty() && ++inflight.heldUp % 2 == 0) {
+                            failures++;
+                            dead = unacked.fail();
+                        }
+                        if (!dead) {
+                            resends++;
+                            toWrite = Frame.encode(inflight.seq, ackIndex, inflight.session, inflight.payload);
+                            deadline = now + timeoutMs;
                         }
                     } else {
                         try { lock.wait(deadline - now); } catch (InterruptedException e) { return; }
@@ -218,7 +251,7 @@ public final class Link {
                 }
             }
             if (dead) {                         // outside the lock: close() takes it and calls the listener
-                close("the dash stopped answering (" + DEAD_AFTER_FAILED_FRAMES + " frames without an acknowledgement)");
+                close("the dash stopped answering (" + DEAD_AFTER_FAILED_FRAMES + " times in a row no acknowledgement)");
                 return;
             }
             try {
@@ -233,8 +266,13 @@ public final class Link {
 
     private void write(byte[] b) throws IOException {
         synchronized (writeLock) {
-            out.write(b);
-            out.flush();
+            writingSince = Mono.ms();
+            try {
+                out.write(b);
+                out.flush();
+            } finally {
+                writingSince = 0;
+            }
         }
     }
 
@@ -300,8 +338,8 @@ public final class Link {
             // the ack is compared by equality only
             if (inflight != null && f.ack == inflight.seq) {
                 if (inflight.session == Proto.FILE) fileFramesAcked++;
+                if (!inflight.done) inflight.ok = true;     // else it came too late for the sender
                 inflight.done = true;
-                inflight.ok = true;
                 inflight = null;
                 unacked.ok();
                 txSeq = (txSeq + 1) & 0x7F;

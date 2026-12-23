@@ -26,6 +26,19 @@ PERFORMANCE OF THIS SOFTWARE.
 
 3. softSurfer / Dan Sunday
 
-brouter-core/btools/router/OsmNogoPolygon.java contains code with the copyright
-notices of softSurfer, Dan Sunday and Norbert Truchsess. The notices are kept in
-that file.
+brouter-core/btools/router/OsmNogoPolygon.java contains code with these
+notices:
+
+Copyright (C) 2018 Norbert Truchsess norbert.truchsess@t-online.de
+
+The following methods are based on work of Dan Sunday published at:
+http://geomalgorithms.com/a03-_inclusion.html
+
+cn_PnPoly, wn_PnPoly, inSegment, intersect2D_2Segments
+
+Copyright 2001 softSurfer, 2012 Dan Sunday, 2018 Norbert Truchsess
+This code may be freely used and modified for any purpose providing that
+this copyright notice is included with it. SoftSurfer makes no warranty for
+this code, and cannot be held liable for any real or imagined damage
+resulting from its use. Users of this code must verify correctness for
+their application.

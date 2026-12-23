@@ -70,17 +70,27 @@ public final class DesignStore {
             s.id = id;
         }
         if (!dir.isDirectory() && !dir.mkdirs()) throw new IOException("cannot create the designs folder");
-        File tmp = new File(dir, s.id + ".tmp");
-        Files.write(tmp.toPath(), s.toJson().getBytes(StandardCharsets.UTF_8));
-        Files.move(tmp.toPath(), file(s.id).toPath(), StandardCopyOption.REPLACE_EXISTING);
+        write(file(s.id), s.toJson().getBytes(StandardCharsets.UTF_8));
         return s;
+    }
+
+    /** Write a file whole or not at all: nothing half-written stays when the phone is full. */
+    private static void write(File f, byte[] data) throws IOException {
+        File tmp = new File(f.getPath() + ".tmp");
+        try {
+            Files.write(tmp.toPath(), data);
+            Files.move(tmp.toPath(), f.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException e) {           // its own words are a path on the phone
+            tmp.delete();
+            throw new IOException("the phone may be out of space", e);
+        }
     }
 
     public synchronized ThemeSpec duplicate(ThemeSpec s) throws IOException {
         ThemeSpec c = s.copy();
         c.id = "";
         String n = c.name.isEmpty() ? Designs.defaultName(c.kind) : c.name;
-        c.name = n.length() > 33 ? n.substring(0, 33) + " copy" : n + " copy";
+        c.name = (n.length() > 33 ? n.substring(0, Character.isHighSurrogate(n.charAt(32)) ? 32 : 33) : n) + " copy";       // never half an emoji
         return save(c);
     }
 
@@ -101,7 +111,7 @@ public final class DesignStore {
         if (!photos.isDirectory() && !photos.mkdirs()) throw new IOException("cannot create the photo folder");
         String name = Hex.of(Hex.md5(jpeg)) + ".jpg";
         File f = new File(photos, name);
-        if (!f.exists()) Files.write(f.toPath(), jpeg);
+        if (f.length() != jpeg.length) write(f, jpeg);        // not there, or cut short when the phone was full
         return name;
     }
 

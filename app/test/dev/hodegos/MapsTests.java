@@ -3,6 +3,7 @@ package dev.hodegos;
 import dev.hodegos.nav.ArrowArt;
 import dev.hodegos.nav.NavState;
 import dev.hodegos.report.ReportBuilder;
+import dev.hodegos.route.AddFiles;
 import dev.hodegos.route.BRouterRouter;
 import dev.hodegos.route.ChosenMaps;
 import dev.hodegos.route.Downloads;
@@ -13,14 +14,17 @@ import dev.hodegos.route.NavSession;
 import dev.hodegos.route.Places;
 import dev.hodegos.route.Rd5;
 import dev.hodegos.route.Regions;
+import dev.hodegos.theme.Json;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.TimeZone;
 
@@ -53,10 +57,19 @@ final class MapsTests {
         chosen();
         places();
         sharedText();
+        mapLinks();
         arrival();
         waiting();
         tileCheck();
         regionNames();
+        shippedMaps();
+        packRules();
+        packSizes();
+        packMates();
+        addingFiles();
+        check("E5_N45".equals(Downloads.tileOfFile("E5_N45.rd5")) && "E5_N45".equals(Downloads.tileOfFile("E5_N45.names")) && Downloads.tileOfFile("E5_N45.rd5.part") == null
+                && Downloads.tileOfFile("E5_N45.names.part") == null && Downloads.tileOfFile("E5_N45") == null && Downloads.tileOfFile("x.rd5") == null && Downloads.tileOfFile(null) == null,
+                "moving the maps to another folder takes the maps and their street names, not half-downloaded files");
         report();
     }
 
@@ -206,8 +219,9 @@ final class MapsTests {
         // what is kept across restarts of the app
         check(Downloads.autoResume("", false, true) && Downloads.autoResume(null, false, false) && Downloads.autoResume("", true, true)
                 && !Downloads.autoResume(Downloads.MSG_REFUSED, false, true) && !Downloads.autoResume(Downloads.MSG_BAD, false, false)
-                && !Downloads.autoResume("", true, false),
-                "after a restart: a download cut short goes on; one that stopped for a reason, or onto mobile data unasked, does not");
+                && !Downloads.autoResume("", true, false)
+                && Downloads.autoResume(Downloads.MSG_STORE_OPEN, false, false) && !Downloads.autoResume(Downloads.MSG_STORE_OPEN, true, false),
+                "after a restart: a download cut short goes on; so does one that waited for the app to be opened; one that stopped for another reason, or onto mobile data unasked, does not");
         check(Downloads.badNote("E35_N45", 2).equals("E35_N45:2") && Downloads.badCount("E35_N45:2", "E35_N45") == 2 && Downloads.badCount("E35_N45:2", "E40_N45") == 0
                 && Downloads.badCount("", "E35_N45") == 0 && Downloads.badCount(null, "E35_N45") == 0 && Downloads.badCount("E35_N45:x", "E35_N45") == 0
                 && Downloads.badCount("E35_N45:-4", "E35_N45") == 0 && Downloads.badNote("../x", 1).isEmpty() && Downloads.badNote("E35_N45", 0).isEmpty(),
@@ -301,6 +315,8 @@ final class MapsTests {
         List<Places.Place> f = p.favourites();
         check(f.size() == 3 && f.get(0).name.equals("Home") && f.get(1).name.equals("Work") && f.get(2).name.equals("Cabin"), "favourites: Home and Work first");
         check(p.setFavourite("cabin", 14, 24) && p.favourites().size() == 3 && p.favourite("CABIN").lat == 14, "favourites: saving under a name again replaces the place");
+        check(p.replacedBy("home", 14, 24) == p.favourite("Home") && p.replacedBy("Home", 13.0001, 23) == null && p.replacedBy("New", 14, 24) == null,
+                "favourites: saving asks first only when the name stands for another place");
         check(p.renameFavourite("Cabin", "Lake house") && p.favourite("Cabin") == null && p.favourite("Lake house").lat == 14
                 && !p.renameFavourite("Lake house", "Home") && !p.renameFavourite("Nope", "X") && !p.renameFavourite("Lake house", " ")
                 && p.renameFavourite("Lake house", "lake house"), "favourites: rename, not onto another one's name");
@@ -356,6 +372,103 @@ final class MapsTests {
         check(never, "3000 random texts: never an error, never coordinates off the globe");
     }
 
+    private static void link(String text, double lat, double lon, String query) {
+        GeoUri.Handover h = GeoUri.handover(false, text);
+        boolean ok = h.query.equals(query) && (Double.isNaN(lat) ? h.place == null : h.place != null && Math.abs(h.place.lat - lat) < 1e-9 && Math.abs(h.place.lon - lon) < 1e-9);
+        check(ok, "map link " + text.replace('\n', ' ') + " -> " + (h.place == null ? "no place" : h.place.lat + "," + h.place.lon) + ", search \"" + h.query + "\"");
+    }
+
+    /** What a phone without a place search makes of a shared text; label = null: words, no place. */
+    private static void near(String text, String label) {
+        GeoUri.Handover h = GeoUri.handover(false, text, false);
+        check(label == null ? h.place == null && !h.query.isEmpty() : h.place != null && Math.abs(h.place.lat - 40.25031) < 1e-9
+                        && Math.abs(h.place.lon + 90.75012) < 1e-9 && h.label.equals(label) && h.query.isEmpty(),
+                "no place search: " + text + " -> " + (h.place == null ? "no place" : h.label));
+    }
+
+    /** Links of Google Maps: the pin or the destination, never the middle of the map or the start of a route. */
+    private static void mapLinks() {
+        final double no = Double.NaN;
+        String g = "https://www.google.com/maps";
+        link(g + "/place/Luna+Cafe/@40.25,-90.7525,17z/data=!3m1!4b1!4m6!3m5!1s0x54:0x34!8m2!3d40.2506!4d-90.75!16s%2Fm%2F01", 40.2506, -90.75, "");
+        link("Look: " + g + "/place/40%C2%B015'01.1%22N+90%C2%B045'00.4%22W/@40.2,-90.7,17z/data=!8m2!3d40.25031!4d-90.75012 nice", 40.25031, -90.75012, "");
+        link(g + "/place/40.25031,-90.75012/@40.2222,-90.7111,17z", 40.25031, -90.75012, "");
+        link(g + "/place/Luna+Cafe,+12+Mill+Road/@40.25,-90.7525,17z", no, no, "Luna Cafe, 12 Mill Road");
+        link(g + "/dir/40.6062,-90.3321/40.25031,-90.75012/", 40.25031, -90.75012, "");
+        link(g + "/dir/40.6062,-90.3321/40.4444,-90.4444/40.25031,-90.75012/@40.4,-90.5,12z/data=!3m1!4b1", 40.25031, -90.75012, "");
+        link(g + "/dir//40.25031,-90.75012/@40.4,-90.5,12z", 40.25031, -90.75012, "");
+        link(g + "/dir/40.6062,-90.3321//@40.4444,-90.5555,12z", no, no, "");
+        link(g + "/dir/40.6062,-90.3321//", no, no, "");
+        // one stop and no empty place for another: it is the destination
+        link(g + "/dir/40.25031,-90.75012", 40.25031, -90.75012, "");
+        link(g + "/dir/40.25031,-90.75012/@40.4444,-90.5555,12z", 40.25031, -90.75012, "");
+        link(g + "/dir/Luna+Cafe/", no, no, "Luna Cafe");
+        link(g + "/dir/Luna+Cafe/@40.4444,-90.5555,12z/data=!4m7!4m6!1m5!1m1!1s0x3:0x4!2m2!1d-90.75012!2d40.25031", 40.25031, -90.75012, "");
+        link(g + "/dir/Mill+Road/Luna+Cafe/@40.4444,-90.5555,12z/data=!4m14!4m13!1m5!1m1!1s0x1:0x2!2m2!1d-90.3321!2d40.6062!1m5!1m1!1s0x3:0x4!2m2!1d-90.75012!2d40.25031!3e0",
+                40.25031, -90.75012, "");
+        // the destination's own numbers are missing: its name is searched for
+        link(g + "/dir/Mill+Road/Luna+Cafe/@40.4444,-90.5555,12z/data=!4m14!4m13!1m5!1m1!1s0x1:0x2!2m2!1d-90.3321!2d40.6062!1m0!3e0", no, no, "Luna Cafe");
+        link(g + "/dir/?api=1&origin=40.6062,-90.3321&destination=40.25031,-90.75012&travelmode=driving", 40.25031, -90.75012, "");
+        link(g + "/dir/?api=1&origin=40.6062%2C-90.3321&destination=40.25031%2C-90.75012", 40.25031, -90.75012, "");
+        link(g + "/dir/?api=1&origin=40.6062,-90.3321&destination=Luna+Cafe", no, no, "Luna Cafe");
+        link(g + "/dir/?api=1&origin=40.6062,-90.3321", no, no, "");
+        link("https://maps.google.com/maps?saddr=40.6062,-90.3321&daddr=40.25031,-90.75012", 40.25031, -90.75012, "");
+        link("https://maps.google.com/?q=40.25031,-90.75012", 40.25031, -90.75012, "");
+        link("https://maps.google.co.uk/maps?ll=40.4444,-90.5555&q=loc:40.25031,-90.75012", 40.25031, -90.75012, "");
+        link(g + "/search/?api=1&query=40.25031%2C-90.75012", 40.25031, -90.75012, "");
+        link(g + "/search/?api=1&query=Luna+Cafe&query_place_id=abc", no, no, "Luna Cafe");
+        link(g + "/@40.25031,-90.75012,15z", 40.25031, -90.75012, "");         // nothing but the map's middle
+        link("https://maps.apple.com/?saddr=40.6062,-90.3321&daddr=40.25031,-90.75012", 40.25031, -90.75012, "");
+        link("https://maps.apple.com/?ll=40.25031,-90.75012&q=Luna", 40.25031, -90.75012, "");
+        link("https://example.org/?at=40.25031,-90.75012", 40.25031, -90.75012, "");
+        link("At 40.25031,-90.75012, see " + g + "/@40.4444,-90.5555,12z", 40.25031, -90.75012, "");
+        // a place named by degrees, minutes and seconds
+        link(g + "/place/40%C2%B030'00.0%22N+90%C2%B015'00.0%22W/@40.4444,-90.5555,17z", 40.5, -90.25, "");
+        link(g + "/place/40%C2%B030'00.0%22S,+90%C2%B015'00.0%22E/", -40.5, 90.25, "");
+        link(g + "/place/40%C2%B075'00.0%22N+90%C2%B015'00.0%22W/", no, no, "40\u00B075'00.0\"N 90\u00B015'00.0\"W");
+        // several stops in an old link: the last one
+        link("https://maps.google.com/maps?saddr=40.6062,-90.3321&daddr=40.4444,-90.4444+to:40.25031,-90.75012", 40.25031, -90.75012, "");
+        link("https://maps.google.com/maps?saddr=Oak+Street&daddr=Mill+Road%20to%3ALuna+Cafe", no, no, "Luna Cafe");
+        // shared without https://
+        link("www.google.com/maps/dir/40.6062,-90.3321/40.25031,-90.75012", 40.25031, -90.75012, "");
+        link("See google.co.uk/maps/place/Luna/@40.4444,-90.5555,12z/data=!8m2!3d40.25031!4d-90.75012", 40.25031, -90.75012, "");
+        link("maps.google.com/?q=Luna+Cafe&ll=40.4444,-90.5555", no, no, "Luna Cafe");
+        link("https://example.org/maps.google.com/?q=Luna&at=40.25031,-90.75012", 40.25031, -90.75012, "");
+        // another site's route to a place in words: not its start
+        link("https://maps.apple.com/?saddr=40.6062,-90.3321&daddr=12+Mill+Road", no, no, "12 Mill Road");
+        link("https://maps.apple.com/?daddr=12+Mill+Road", no, no, "12 Mill Road");
+        link("Dinner at Luna https://example.org/?destination=x1", no, no, "Dinner at Luna");
+        // OpenStreetMap: the marker, and the end of a route, never its start
+        String o = "https://www.openstreetmap.org/";
+        link(o + "?mlat=40.25031&mlon=-90.75012#map=17/40.4444/-90.5555", 40.25031, -90.75012, "");
+        link(o + "directions?engine=graphhopper_car&route=40.6062%2C-90.3321%3B40.25031%2C-90.75012#map=12/40.4444/-90.5555", 40.25031, -90.75012, "");
+        link(o + "directions?route=40.6062,-90.3321;40.4444,-90.4444;40.25031,-90.75012", 40.25031, -90.75012, "");
+        link(o + "directions?from=40.6062%2C-90.3321&to=40.25031%2C-90.75012", 40.25031, -90.75012, "");
+        link(o + "directions?from=40.6062%2C-90.3321&to=12+Mill+Road", no, no, "12 Mill Road");
+        link(o + "directions?route=40.6062%2C-90.3321%3B", no, no, "");
+        link(o + "directions?route=40.6062%2C-90.3321", no, no, "");
+        link(o + "directions?from=40.6062%2C-90.3321", no, no, "");
+        link(o + "search?query=40.25031%2C-90.75012", 40.25031, -90.75012, "");
+        // degrees in shared text, and typed into the search box
+        link("40\u00B030'00.0\"N 90\u00B015'00.0\"W\nhttps://maps.app.goo.gl/AbCdEf123456", 40.5, -90.25, "");
+        link("Meet at 40\u00B030\u203200\u2033S, 90\u00B015\u203200\u2033E, not 41.1234,-91.1234", -40.5, 90.25, "");
+        link("Meet at 40.25031,-90.75012, not 40\u00B030'00.0\"N 90\u00B015'00.0\"W", 40.25031, -90.75012, "");
+        link("140\u00B030'00.0\"N 90\u00B015'00.0\"W", no, no, "140\u00B030'00.0\"N 90\u00B015'00.0\"W");
+        GeoUri typed = GeoUri.parse(" 40\u00B030' 0\" N, 90\u00B015' 0\" W ");
+        check(typed != null && Math.abs(typed.lat - 40.5) < 1e-9 && Math.abs(typed.lon + 90.25) < 1e-9, "a place typed in degrees, minutes and seconds needs no search");
+        // a phone without a place search: the middle of the map, said to be near; never that of a route
+        near(g + "/place/Luna+Cafe/@40.25031,-90.75012,17z", "Near Luna Cafe");
+        near("https://maps.google.com/?q=Luna+Cafe&sll=40.6062,-90.3321&ll=40.25031,-90.75012", "Near Luna Cafe");
+        near(g + "/place/Home?ll=40.25031,-90.75012", "Near the shared place");
+        near(g + "/dir/Mill+Road/Luna+Cafe/@40.25031,-90.75012,12z", null);
+        near("https://maps.google.com/?saddr=Mill+Road&daddr=Luna+Cafe&ll=40.25031,-90.75012", null);
+        near("Luna Cafe", null);
+        // the app's own share: a name and a short link, which holds no place
+        link("Luna Cafe\nhttps://maps.app.goo.gl/AbCdEf123456?g_st=ac", no, no, "Luna Cafe");
+        link("https://maps.app.goo.gl/AbCdEf123456", no, no, "");
+        link("HTTP://example.org/a Dinner at Luna", no, no, "Dinner at Luna");
+    }
+
     private static void arrival() {
         TimeZone utc = TimeZone.getTimeZone("UTC"), plus2 = TimeZone.getTimeZone("GMT+02:00");
         long t = 1_797_000_000_000L;            // some day; made a round start below
@@ -407,14 +520,249 @@ final class MapsTests {
         try {
             Regions r = Regions.parse(new String(Files.readAllBytes(new File("app/assets/routing/regions.json").toPath()), StandardCharsets.UTF_8),
                     new String(Files.readAllBytes(new File("app/assets/routing/tiles.json").toPath()), StandardCharsets.UTF_8));
-            Regions.Region one = r.byId("us-ks");
-            String name = one == null ? null : r.nameFor(one.tiles.get(0));
-            boolean state = false;
-            if (name != null) for (Regions.Region s : r.statesOf("usa")) state |= s.name.equals(name);
-            check(state && r.nameFor("E0_S90") == null && r.nameFor(null) == null && r.nameFor("nonsense") == null,
+            String name = r.nameFor("W85_N25");
+            check("Florida".equals(name) && r.nameFor("E0_S90") == null && r.nameFor(null) == null && r.nameFor("nonsense") == null,
                     "a missing map file is named by its state or province (" + name + "), not by its file name");
+            // New York City, Washington, Cincinnati, and a map California shares with Mexico
+            check(r.nameFor("W75_N40") == null && r.nameFor("W80_N35") == null && r.nameFor("W85_N35") == null && r.nameFor("W120_N30") == null && r.nameFor("E5_N45") == null,
+                    "a map several states or countries share gets no name: it would be another state's");
         } catch (Exception e) {
             check(false, "region names: " + e);
+        }
+    }
+
+    /** The catalogue is the whole world's, the packs of this version hold a part of it. */
+    private static void shippedMaps() {
+        try {
+            Regions r = Regions.parse(new String(Files.readAllBytes(new File("app/assets/routing/regions.json").toPath()), StandardCharsets.UTF_8),
+                    new String(Files.readAllBytes(new File("app/assets/routing/tiles.json").toPath()), StandardCharsets.UTF_8));
+            Map<String, Object> index = Json.parseObject(new String(Files.readAllBytes(new File("app/assets/routing/packs.json").toPath()), StandardCharsets.UTF_8));
+            Set<String> named = Json.obj(index, "names").keySet(), shipped = new HashSet<>(), listed = new HashSet<>();
+            for (Object p : Json.obj(index, "packs").values()) {
+                List<String> tiles = new ArrayList<>();
+                for (Object t : Json.arr(Json.obj(p), "tiles")) tiles.add(String.valueOf(t));
+                listed.addAll(tiles);
+                shipped.addAll(Downloads.shipped(tiles, named));
+            }
+            check(shipped.equals(named) && listed.size() > shipped.size() && Downloads.shipped(list("E5_N45", "E10_N45"), set("E10_N45")).equals(list("E10_N45"))
+                    && Downloads.shipped(list("E5_N45"), set()).equals(list("E5_N45")), "packs: " + shipped.size() + " of the " + listed.size() + " maps in the table are in this version's packs; without that list all of them count");
+            Regions o = r.offered(shipped);
+            boolean none = true, some = true;
+            long usa = 0;
+            for (Regions.Region x : r.all()) {
+                long bytes = 0;
+                for (String t : x.tiles) if (shipped.contains(t)) bytes += r.tileBytes(t);
+                Regions.Region y = o.byId(x.id);
+                if (bytes == 0 || bytes < x.bytes / 10) none &= y == null;
+                else some &= y != null && y.bytes == bytes && y.tiles.equals(x.tiles) && y.name.equals(x.name);
+                if (x.id.equals("usa")) usa = bytes;
+            }
+            check(none && some && usa > 1_000_000_000L && o.byId("usa").bytes == r.byId("usa").bytes && o.countries().size() < r.countries().size()
+                            && !o.partly(o.byId("usa").tiles) && !r.partly(r.byId("can").tiles) && o.byId("can") != null && o.partly(o.byId("can").tiles),
+                    "maps on offer: only countries and states with a map in the packs (" + o.countries().size() + " of " + r.countries().size() + " countries), sized by what will come; Canada is there in part");
+            check(o.world() == null && r.world() != null && r.offered(r.tileNames()).world().bytes == r.world().bytes && r.offered(null) == r && r.offered(set()) == r,
+                    "maps on offer: \"Entire world\" only when no country is left out");
+            Regions small = Regions.parse("{\"regions\":[{\"id\":\"aaa\",\"name\":\"Aland\",\"tiles\":[\"E5_N45\",\"E10_N45\"]},{\"id\":\"bbb\",\"name\":\"Bland\",\"tiles\":[\"E15_N45\"]}]}",
+                    "{\"listed\":\"some day\",\"tiles\":{\"E5_N45\":10,\"E10_N45\":20,\"E15_N45\":40}}").offered(set("E10_N45"));
+            check(small.countries().size() == 1 && small.byId("aaa").bytes == 20 && small.bytes(list("E5_N45", "E15_N45")) == 0 && small.exists("E15_N45")
+                    && small.existing(list("E15_N45")).size() == 1, "maps on offer: a map that is not in the packs still exists, it only has nothing to download");
+        } catch (Exception e) {
+            check(false, "maps on offer: " + e);
+        }
+    }
+
+    /** The size told for a download or an update is that of the whole packs, as they come. */
+    private static void packSizes() {
+        try {
+            Regions r = Regions.parse(new String(Files.readAllBytes(new File("app/assets/routing/regions.json").toPath()), StandardCharsets.UTF_8),
+                    new String(Files.readAllBytes(new File("app/assets/routing/tiles.json").toPath()), StandardCharsets.UTF_8));
+            Map<String, Object> index = Json.parseObject(new String(Files.readAllBytes(new File("app/assets/routing/packs.json").toPath()), StandardCharsets.UTF_8));
+            Set<String> named = Json.obj(index, "names").keySet();
+            Map<String, String> packOf = new HashMap<>();
+            Map<String, List<String>> tilesOf = new HashMap<>();
+            for (Map.Entry<String, Object> p : Json.obj(index, "packs").entrySet()) {
+                List<String> tiles = new ArrayList<>();
+                for (Object t : Json.arr(Json.obj(p.getValue()), "tiles")) tiles.add(String.valueOf(t));
+                tiles = Downloads.shipped(tiles, named);
+                for (String t : tiles) packOf.put(t, p.getKey());
+                tilesOf.put(p.getKey(), tiles);
+            }
+            List<String> one = list("W110_N45");
+            Set<String> all = Downloads.withPacks(one, set(), packOf, tilesOf);
+            check(all.size() == 8 && all.containsAll(tilesOf.get(packOf.get("W110_N45"))) && r.bytes(all) > 10 * r.bytes(one),
+                    "one small map brings its whole pack: " + Downloads.size(r.bytes(one)) + " of " + Downloads.size(r.bytes(all)) + ", without street names");
+            check(Downloads.withPacks(one, set("W110_N45"), packOf, tilesOf).equals(set("W110_N45")) && Downloads.withPacks(list("E0_S90"), null, packOf, tilesOf).equals(set("E0_S90"))
+                    && Downloads.withPacks(one, null, packOf, tilesOf).equals(all), "... but not when it is on the phone already; a map in no pack brings only itself");
+            // Hawaii: a few MB in two packs, one of which also holds land far bigger than the islands
+            Map<String, Object> names = Json.obj(index, "names");
+            java.util.function.ToLongFunction<String> size = t -> r.tileBytes(t) + (names.get(t) instanceof Number ? ((Number) names.get(t)).longValue() : 0);
+            List<String> hawaii = r.byId("us-hi").tiles;
+            long own = 0, comes = 0, table = 0;
+            for (String t : hawaii) own += size.applyAsLong(t);
+            for (String t : Downloads.withPacks(hawaii, set(), packOf, tilesOf)) comes += size.applyAsLong(t);
+            for (Object p : Json.obj(index, "packs").values()) if (Json.arr(Json.obj(p), "tiles").contains("W155_N15")) table = ((Number) Json.obj(p).get("bytes")).longValue();
+            long room = Downloads.largestPack(hawaii, set(), packOf, tilesOf, size);
+            check(own < 6_000_000 && comes > 10 * own && Downloads.extraNote(own, comes).equals(Downloads.size(comes - own) + " of this is other maps that come with it."),
+                    "Hawaii is " + Downloads.size(own) + " and " + Downloads.size(comes) + " come: the screen says what the rest is");
+            check(room > 0 && room <= comes && table > 2 * room && Downloads.largestPack(hawaii, new HashSet<>(hawaii), packOf, tilesOf, size) == 0
+                    && Downloads.largestPack(list("E0_S90"), null, packOf, tilesOf, size) == 0,
+                    "the room for the store's copy counts only the maps this version ships: " + Downloads.size(room) + ", not the " + Downloads.size(table) + " of the world's table");
+        } catch (Exception e) {
+            check(false, "pack sizes: " + e);
+        }
+        long made = 5000;
+        Map<String, Long> tile = Map.of("W110_N45", 5000L, "W105_N45", 4000L, "W100_N45", 5000L, "W95_N45", 4000L), names = Map.of("W110_N45", 5000L, "W105_N45", 4000L, "W95_N45", 4000L);
+        List<String> old = Downloads.outdated(list("W110_N45", "W105_N45", "W100_N45", "W95_N45"), set("W95_N45"), made, t -> tile.getOrDefault(t, -1L), t -> true, t -> names.getOrDefault(t, -1L));
+        check(old.equals(list("W105_N45", "W100_N45")), "an update fetches only old maps and those without their street names, none that no pack has");
+    }
+
+    /** What a pack brings besides the maps asked for: told once in the progress, and dropped with them. */
+    private static void packMates() {
+        Map<String, String> packOf = Map.of("E5_N45", "m_a", "E10_N45", "m_a", "E15_N45", "m_a", "E20_N45", "m_b");
+        List<String> queue = list("E5_N45", "E20_N45", "E10_N45", "E15_N45");
+        check(Downloads.arriveWith(queue, "m_a", packOf::get).equals(list("E5_N45", "E10_N45", "E15_N45")) && Downloads.arriveWith(queue, "m_c", packOf::get).isEmpty()
+                && Downloads.arriveWith(list("E0_N0"), null, packOf::get).isEmpty(), "progress: every queued map of a pack is counted with the pack it arrives in");
+        Map<String, List<String>> tilesOf = Map.of("m_a", list("E5_N45", "E10_N45", "E15_N45"), "m_b", list("E20_N45"));
+        java.util.function.ToLongFunction<String> size = t -> t.equals("E5_N45") ? 100 : t.equals("E10_N45") ? 20 : t.equals("E15_N45") ? 3 : 1000;
+        check(Downloads.toCome(list("E10_N45", "E20_N45"), t -> true, packOf::get, tilesOf::get, size) == 1123
+                && Downloads.toCome(list("E10_N45", "E15_N45"), t -> t.equals("E15_N45"), packOf::get, tilesOf::get, size) == 123
+                && Downloads.toCome(list("E10_N45", "E15_N45"), t -> false, packOf::get, tilesOf::get, size) == 23
+                && Downloads.toCome(list("E0_N0"), t -> true, t -> null, tilesOf::get, t -> 7) == 7 && Downloads.toCome(list(), t -> true, packOf::get, tilesOf::get, size) == 0,
+                "what is still to come counts a pack whole and once, also when a part of it is on the phone already");
+        check(Downloads.copied(false, false, false) && Downloads.copied(true, true, false) && Downloads.copied(true, false, true) && !Downloads.copied(true, false, false),
+                "an update does not bring back a map of the pack that the user deleted");
+        Downloads.Fetched run = new Downloads.Fetched();
+        run.tile("E5_N45", true);
+        run.tile("E10_N45", false);
+        boolean before = run.has("m_a", "E5_N45");
+        run.pack("m_a");
+        boolean left = Downloads.notInPack(false, -1, run.has("m_a", "E10_N45")), sea = Downloads.notInPack(false, -1, run.has("m_a", "E15_N45"));
+        run.tile("E10_N45", true);
+        check(!before && run.has("m_a", "E5_N45") && !left && sea && run.has("m_a", "E10_N45") && !run.has("m_b", "E20_N45"),
+                "a map an update left out and the user chose meanwhile is fetched, not called \"not available\"");
+        run.clear();
+        check(!run.has("m_a", "E5_N45"), "the next run of the download fetches a pack anew");
+        dev.hodegos.route.ChosenMaps two = new dev.hodegos.route.ChosenMaps();
+        two.put("around-100", "Around me, 60 mi", list("E5_N45"));
+        two.put("around-200000", "Around me, 60 mi", list("E20_N45"));
+        two.put("around-300000", "Around me, 30 mi", list("E20_N45"));
+        two.put("extra", "Maps for a route", list("E20_N45"));
+        List<String> shown = new ArrayList<>(), later = new ArrayList<>();
+        for (dev.hodegos.route.ChosenMaps.Entry e : two.all()) shown.add(two.shownName(e, ms -> "day " + ms / 86_400_000, ms -> "ms " + ms));
+        two.put("around-200060", "Around me, 60 mi", list("E10_N45"));
+        for (dev.hodegos.route.ChosenMaps.Entry e : two.all()) later.add(two.shownName(e, ms -> "day " + ms / 86_400_000, ms -> "ms " + ms));
+        check(shown.equals(list("Around me, 60 mi, day 0", "Around me, 60 mi, day 2", "Around me, 30 mi", "Maps for a route"))
+                && later.get(0).equals("Around me, 60 mi, day 0") && later.get(1).equals("Around me, 60 mi, ms 200000000") && later.get(4).equals("Around me, 60 mi, ms 200060000"),
+                "two circles of one size are told apart by their day, or by the time on one day " + later);
+        check(Downloads.dropWith(queue, list("E5_N45"), set("E20_N45"), packOf::get).equals(set("E5_N45", "E10_N45", "E15_N45"))
+                && Downloads.dropWith(queue, list("E5_N45"), set("E15_N45"), packOf::get).equals(set("E5_N45"))
+                && Downloads.dropWith(list("E20_N45"), list("E5_N45"), set(), packOf::get).equals(set("E5_N45"))
+                && Downloads.dropWith(list("E0_N0"), list("E0_N0"), set(), t -> null).equals(set("E0_N0")),
+                "deleting a map whose download stopped also drops what was queued only because it comes along, not what another choice needs");
+        check(Downloads.extraNote(5_000_000, 5_000_000).isEmpty() && Downloads.extraNote(5_000_000, 5_100_000).isEmpty() && Downloads.extraNote(0, 0).isEmpty()
+                && Downloads.extraNote(5_000_000, 62_000_000).equals("57 MB of this is other maps that come with it."), "a download of only the chosen maps carries no note");
+        java.util.function.ToLongFunction<java.util.Collection<String>> mb1 = all -> all.size() * 1_000_000L;
+        check(Downloads.extraNote(list("E5_N45", "E10_N45"), list("E5_N45", "E10_N45"), mb1).isEmpty()
+                && Downloads.extraNote(list("E5_N45", "E10_N45"), list("E5_N45", "E10_N45", "E15_N45"), mb1).equals("1 MB of this is other maps that come with it."),
+                "a chosen map that is on the phone and comes again with its pack is not called another map");
+        check(Downloads.waitsFor(true, false, false) == null && Downloads.waitsFor(false, true, true).equals(Downloads.MSG_NO_NETWORK) && Downloads.waitsFor(true, true, false).equals(Downloads.MSG_WIFI)
+                && Downloads.waitsFor(true, false, true).equals(Downloads.MSG_STORE_WIFI) && Downloads.waitsFor(true, true, true).equals(Downloads.MSG_STORE_WIFI) && !Downloads.MSG_STORE_WIFI.equals(Downloads.MSG_WIFI),
+                "a pack Google Play sends only over Wi-Fi is said as such: \"Use mobile data\" would not help");
+        long mb = 1_000_000, free = 300 * mb;
+        check(!Downloads.fits(Downloads.packRoom(200 * mb, 200 * mb, 0), free) && Downloads.fits(Downloads.packRoom(0, 200 * mb, 0), free) && Downloads.fits(Downloads.packRoom(120 * mb, 0, 60 * mb), free),
+                "a pack is fetched only when it fits twice, or is on the phone already; an update needs room for one map more");
+    }
+
+    /** Map files of the user's own: what is said about each, and one add at a time for the whole app. */
+    private static void addingFiles() {
+        AddFiles.Result ok = AddFiles.Result.ADDED, bad = AddFiles.Result.NOT_A_MAP, full = AddFiles.Result.FULL, failed = AddFiles.Result.FAILED;
+        check(AddFiles.words(List.of(ok)).equals("Added 1 map file.") && AddFiles.words(List.of(ok, bad, ok)).equals("Added 2 map files. 1 file is not a map for Hodegos.")
+                && AddFiles.words(List.of(bad, bad)).equals("2 files are not maps for Hodegos.") && AddFiles.words(List.of()).isEmpty(), "added map files: how many, and how many are no maps");
+        check(AddFiles.words(List.of(full)).equals("Not enough storage for 1 file. Free up space.") && AddFiles.words(List.of(failed)).equals("1 file could not be copied. Try again.")
+                && AddFiles.words(List.of(ok, full, full)).equals("Added 1 map file. Not enough storage for 2 files. Free up space."),
+                "added map files: a full phone or a file that cannot be read is not called a wrong file");
+        check(AddFiles.tooBig(100_000_000, 120_000_000) && !AddFiles.tooBig(100_000_000, 200_000_000) && !AddFiles.tooBig(0, 0) && !AddFiles.tooBig(-1, 0) && !AddFiles.tooBig(100, Long.MAX_VALUE),
+                "added map files: one that does not fit is not begun; one of unknown size is tried");
+        AddFiles a = new AddFiles();
+        boolean first = !a.running() && a.takeNote() == null && a.begin() && a.running(), second = a.begin();
+        a.end(List.of(ok));
+        check(first && !second && !a.running() && "Added 1 map file.".equals(a.takeNote()) && a.takeNote() == null && a.begin(),
+                "added map files: a second add does not begin while one runs; the result is told once, by whichever screen is open");
+    }
+
+    /** A map from a pack: when there is nothing to fetch for it, what the store's failures mean, and a pack that stopped arriving. */
+    private static void packRules() {
+        long made = 5000;
+        check(Downloads.upToDate(false, made, 3000, true, 3000, false) && !Downloads.upToDate(false, made, -1, true, -1, false)
+                && !Downloads.upToDate(false, made, 5000, true, -1, false) && Downloads.upToDate(false, made, 5000, false, -1, false),
+                "a map without the street names its pack holds is not finished: Resume fetches them");
+        check(Downloads.upToDate(true, made, 5000, true, 5000, false) && !Downloads.upToDate(true, made, 4000, true, 4000, false)
+                && !Downloads.upToDate(true, made, 5000, true, -1, false) && !Downloads.upToDate(true, made, 5000, true, 4000, false)
+                && !Downloads.upToDate(true, 0, 5000, true, 5000, false), "an update skips a map only when the map and its street names are this version's");
+        check(Downloads.upToDate(false, made, 5000, true, -1, true) && Downloads.upToDate(true, made, 5000, true, 4000, true)
+                && !Downloads.upToDate(false, made, -1, true, -1, true) && !Downloads.upToDate(true, 0, 5000, true, 5000, true),
+                "a pack that was just copied is not fetched again for street names that failed their check");
+        check(!Downloads.upToDate(true, made, 4000, true, 4000, true) && Downloads.upToDate(false, made, 4000, true, 4000, true),
+                "... but an update still renews an old map whose pack was copied for a missing map beside it");
+        check(Downloads.setupNote(false, false, "").equals("The map is downloading.") && Downloads.setupNote(true, false, "Waiting for Wi-Fi").equals("Waiting for Wi-Fi.")
+                && Downloads.setupNote(true, false, Downloads.MSG_BUSY).equals(Downloads.MSG_BUSY) && Downloads.setupNote(true, false, "").equals("Download paused.")
+                && Downloads.setupNote(false, true, "").equals("Download stopped.") && Downloads.setupNote(false, true, Downloads.MSG_FULL).equals("Download stopped. " + Downloads.MSG_FULL),
+                "setup wizard: \"The map is downloading\" only while it is; else what it waits for or why it stopped");
+        check(Downloads.setupMissing(0, 0).equals("No offline maps yet: no directions.") && Downloads.setupMissing(0, 2).equals("Offline map not downloaded yet: no directions.")
+                && Downloads.setupMissing(1, 0).isEmpty() && Downloads.setupMissing(1, 3).isEmpty(),
+                "setup wizard, last step: a map that is still to come counts as missing");
+        check(Downloads.notInPack(true, -1, true) && Downloads.notInPack(false, -1, true) && !Downloads.notInPack(true, 4000, true) && !Downloads.notInPack(true, -1, false),
+                "a map its pack turned out not to have does not fetch the pack again, in an update neither");
+        String one = Downloads.packsNote("", "m_a", true), two = Downloads.packsNote(one, "m_b", true);
+        check(one.equals("m_a") && two.equals("m_a,m_b") && Downloads.packsNote(two, "m_b", true).equals(two) && Downloads.packsNote(two, "m_a", false).equals("m_b")
+                && Downloads.packsNote(one, "m_a", false).isEmpty() && Downloads.packsNote(null, "m_a", false).isEmpty(),
+                "a pack asked of the store is remembered until it is given back");
+        check(Downloads.packsLeft(two, set("m_b")).equals(list("m_a")) && Downloads.packsLeft(two, set()).equals(list("m_a", "m_b")) && Downloads.packsLeft(two, set("m_a", "m_b")).isEmpty()
+                && Downloads.packsLeft("", set()).isEmpty() && Downloads.packsLeft(null, set()).isEmpty(),
+                "a pack the app did not live to give back goes when nothing queued needs it (after a cancel: all of them)");
+        Downloads.Verdict net = Downloads.onStoreError(Downloads.STORE_NETWORK, "x", true, true, 0), off = Downloads.onStoreError(Downloads.STORE_NETWORK, "x", false, true, 0),
+                full = Downloads.onStoreError(Downloads.STORE_FULL, "x", true, true, 0), other = Downloads.onStoreError(-3, "Store says no.", true, false, 0),
+                hidden = Downloads.onStoreError(Downloads.STORE_BACKGROUND, "Store says no.", true, false, 0), shown = Downloads.onStoreError(Downloads.STORE_BACKGROUND, "Store says no.", true, true, 0);
+        check(net.action == Downloads.Action.RETRY && net.waitMs == 5000 && off.action == Downloads.Action.PAUSE && Downloads.MSG_NO_NETWORK.equals(off.message)
+                && Downloads.onStoreError(Downloads.STORE_NETWORK, "x", true, true, Downloads.MAX_RETRIES).action == Downloads.Action.STOP
+                && Downloads.onStoreError(0, "x", false, true, 9).action == Downloads.Action.PAUSE,
+                "the store lost the network: waits for it, or tries again a few times; never an end at the first failure");
+        check(full.action == Downloads.Action.STOP && full.message.equals(Downloads.MSG_FULL) && Downloads.onStoreError(Downloads.STORE_FULL, "x", false, true, 0).message.equals(Downloads.MSG_FULL)
+                && other.action == Downloads.Action.STOP && other.message.equals("Store says no."), "the store found the phone full: said as such; any other refusal stops with its own message");
+        check(hidden.action == Downloads.Action.STOP && hidden.message.equals(Downloads.MSG_STORE_OPEN) && shown.action == Downloads.Action.STOP && shown.message.equals("Store says no.")
+                && !Downloads.autoResume(shown.message, false, true),
+                "the store refuses while the app is in the background: says to open it; the same with a screen shown is a plain refusal, not tried again by itself");
+        // on mobile data without "Wi-Fi only" opening the screen starts nothing, so the text names the button instead
+        check(Downloads.MSG_STORE_OPEN.contains("Resume it in Offline maps") && !Downloads.MSG_STORE_OPEN.contains("Open Offline maps") && !Downloads.autoResume(Downloads.MSG_STORE_OPEN, true, false),
+                "the text of that stop points to Resume, never promises that opening the screen is enough");
+        check(Downloads.filesToAdd(list()).isEmpty() && Downloads.filesToAdd(list("E5_N45")).equals("Missing map file: E5_N45.rd5. Add it with \"Add map files\" below.")
+                && Downloads.filesToAdd(list("E5_N45", "E10_N45")).equals("Missing map files: E5_N45.rd5, E10_N45.rd5. Add them with \"Add map files\" below."),
+                "a build without a store names the map files that are missing");
+        notices();
+        Downloads.Arrival a = new Downloads.Arrival();
+        boolean ok = a.arrived(0, 0) && !a.arrived(0, 300) && a.arrived(100, 300) && !a.arrived(100, 300);
+        check(ok, "a pack on its way keeps the phone awake only while bytes arrive");
+        boolean early = false;
+        for (long t = 0; t < 59_000; t += 1000) early |= a.lost(false, t);
+        boolean blip = a.lost(true, 59_000) || a.lost(false, 60_000) || a.lost(false, 119_000), gone = a.lost(false, 120_000);
+        a.arrived(200, 300);
+        boolean again = a.lost(false, 121_000);
+        a.arrived(300, 300);
+        check(!early && !blip && gone && !again && !a.lost(false, 999_000), "a pack is given up for now after a minute without any network, not after a short gap, while bytes still come or when all of it is here");
+    }
+
+    /** The app carries BRouter's NOTICE, not its sources: every copyright notice in the polygon code has to be in it. */
+    private static void notices() {
+        try {
+            File dir = new File("app/third_party/brouter");
+            String notice = new String(Files.readAllBytes(new File(dir, "NOTICE").toPath()), StandardCharsets.UTF_8).replaceAll("\\s+", " "),
+                    code = new String(Files.readAllBytes(new File(dir, "brouter-core/btools/router/OsmNogoPolygon.java").toPath()), StandardCharsets.UTF_8);
+            java.util.regex.Matcher m = java.util.regex.Pattern.compile("/\\*+\\s*(Copyright.*?)\\s*\\*+/", java.util.regex.Pattern.DOTALL).matcher(code);
+            int found = 0, missing = 0;
+            while (m.find()) { found++; if (!notice.contains(m.group(1).replaceAll("\\s+", " "))) missing++; }
+            check(found == 4 && missing == 0, "the copyright notices of the polygon code are in the NOTICE the app shows");
+        } catch (java.io.IOException e) {
+            check(false, "the third-party notices can be read (" + e.getClass().getSimpleName() + ")");
         }
     }
 

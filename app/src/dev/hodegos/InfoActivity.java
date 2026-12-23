@@ -56,7 +56,7 @@ public class InfoActivity extends Activity {
                 + "\u2022 Place search, through the phone's location service (Google's on most phones).\n\n"
                 + "Nothing else. Routes are computed on the phone.");
         section(root, "Location",
-                "Optional. \"All the time\" is asked only if you choose it for \"Remember where I parked\", and used only to save the parked spot. With the app closed, it reads location only to save the parked spot and during a navigation you started.\n\n"
+                "Optional. \"All the time\" is asked only if you choose it for \"Remember where I parked\", and used only to save the parked spot. With the app closed, it reads location only to save the parked spot (when the key is turned off or the dash disconnects) and during a navigation you started.\n\n"
                 + "\u2022 Approximate: weather by phone's location (rounded to about " + (miles ? "0.6 mi" : "1 km") + "), \"Around me\" map downloads.\n\n"
                 + "\u2022 Precise: the parked spot and offline navigation.\n\n"
                 + "\u2022 On Android 11 and older, Android also wants it for the Bluetooth scan that finds your dash.\n\n"
@@ -68,7 +68,7 @@ public class InfoActivity extends Activity {
         section(root, "Bluetooth, photos, the dash",
                 "\u2022 Bluetooth: to find, pair with and talk to your dash.\n\n"
                 + "\u2022 Photos: only one you pick.\n\n"
-                + "\u2022 From the dash: model code, firmware and protocol version, top speed, languages, settings (with the name set on it), key on or off, odometer, current screen.");
+                + "\u2022 From the dash: model code, firmware and protocol version, top speed, languages, settings (with the name set on it), key on or off, current speed, odometer, current screen.");
         section(root, "Stored on the phone",
                 "\u2022 Settings, your dash's Bluetooth address and name and what it reported about itself, your designs and photos, your scooter's make, model and year if you typed them.\n\n"
                 + "\u2022 The latest parked spot,"
@@ -78,7 +78,7 @@ public class InfoActivity extends Activity {
                 + "\u2022 A short activity log without messages, positions or places.\n\n"
                 + "Nothing goes into Android's backups. Uninstalling removes it all.");
         section(root, "What leaves the phone",
-                "\u2022 To your dash: the time, designs, directions, weather and the notifications you chose.\n\n"
+                "\u2022 To your dash: the time, the phone's battery level, designs, directions, weather and the notifications you chose.\n\n"
                 + "\u2022 Open-Meteo, while weather is on: your rough location or city, and the city name you type."
         );
         section(root, "Other apps and services",

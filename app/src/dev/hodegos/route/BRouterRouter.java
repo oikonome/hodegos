@@ -23,7 +23,7 @@ import java.util.Set;
  * routing/lookups.dat; the Android side copies them out). One route at a time: a second caller waits.
  * Nothing is logged; error messages name tiles, never places.
  */
-public final class BRouterRouter implements Router {
+public class BRouterRouter implements Router {
     private final File segmentDir, profile;
     /** A route that is not found within this time fails with TIMEOUT. */
     public volatile long timeoutMs = 60_000;
@@ -71,10 +71,30 @@ public final class BRouterRouter implements Router {
     public static final double END_GAP_MAX_M = 5000;
     /** The arrow of a roundabout leaves the ring between this many degrees round it from the entry. */
     public static final double RING_SWEEP_MIN = 45, RING_SWEEP_MAX = 330;
+    /** A ring that bends this much (or roads that turn this much onto and off it) says which way round it is driven. */
+    public static final double RING_BEND_DEG = 25;
     /** Roundabout directions are measured over this many metres of the road in and the road out. */
     private static final double ROUNDABOUT_ARM_M = 20;
     /** A slight turn or "keep" the engine puts within this many metres after a roundabout's exit is the exit itself. */
     private static final double ROUNDABOUT_EXIT_HINT_M = 25;
+
+    /** A motorway or trunk road forks where it goes on as two or more such roads, each within this many degrees of straight on. */
+    public static final double FORK_MAX_DEG = 45;
+    /** ... but a way that turns off this much more than the way taken bends leaves a road that simply goes on: no fork. */
+    public static final double FORK_ASIDE_DEG = 25;
+    /** No word about a fork this close to a manoeuvre the engine gave. */
+    private static final double FORK_CLEAR_M = 50;
+    /** A "U-turn" of the engine this close before a roundabout, where the road itself bends less than this, is the ride round the roundabout. */
+    private static final double RING_UTURN_M = 40, RING_UTURN_BEND_DEG = 100;
+    /** ... and where the road itself bends this much there, that turn is said as well. */
+    private static final double RING_TURN_BEND_DEG = 45;
+    /** A tile between two far places is named with the ones at the ends when the straight line runs in it for this long. */
+    public static final double BETWEEN_MIN_M = 20_000;
+    /** The second try for a rider who is on a toll road although toll roads are avoided takes no longer than this. */
+    private static final long LEAVE_TOLL_MS = 20_000;
+    /** Whether the rider is on a toll road shows in a short route to a place this far ahead, in metres (the next one when there is none), each within this time. */
+    private static final double[] ON_TOLL_AHEAD_M = {500, 1500, 4000};
+    private static final long ON_TOLL_MS = 3_000;
 
     /**
      * Every routing tile that exists ("E5_N45", from the bundled list), or null = not known. When set, a tile that
@@ -95,10 +115,14 @@ public final class BRouterRouter implements Router {
     private volatile long cancelledThrough;
     /** Destinations that had to be moved to find a route, "lat,lon" to {lat, lon}; guarded by runLock. */
     private final java.util.LinkedHashMap<String, double[]> adjusted = new java.util.LinkedHashMap<>();
+    /** For a stand-in found because tiles beside the destination were absent: those tiles, by the key of "adjusted"; guarded by runLock. */
+    private final Map<String, List<String>> adjustedWithout = new HashMap<>();
     /** The engine's own message for the failure of the last attempt; guarded by runLock. */
     private String engineError;
     /** OSM tags of the first way of the route the last successful attempt gave; guarded by runLock. */
     private String firstWay = "";
+    /** The attempts take no longer than this (and never longer than timeoutMs); guarded by runLock. */
+    private long limitMs = Long.MAX_VALUE;
 
     /**
      * @param segmentDir directory holding the .rd5 routing tiles
@@ -157,10 +181,17 @@ public final class BRouterRouter implements Router {
             if (!profile.isFile() || !new File(profile.getParentFile(), "lookups.dat").isFile())
                 throw new RouteException(RouteException.Reason.ERROR, "routing profile files are missing");
             List<String> missing = missingTiles(fromLat, fromLon, toLat, toLon);
-            if (!missing.isEmpty()) throw noData(missing);
+            if (!missing.isEmpty()) {
+                // the maps in between are needed as well: named now, or they would be asked for after this download
+                Set<String> all = new LinkedHashSet<>(missing);
+                all.addAll(missingBetween(fromLat, fromLon, toLat, toLon));
+                throw noData(new ArrayList<>(all));
+            }
             Double heading = startHeadingOrNull != null && !startHeadingOrNull.isNaN() ? startHeadingOrNull : null;
 
-            // a destination that needed a stand-in last time: go there at once
+            // a destination that needed a stand-in last time: go there at once, unless a map it was missing has come since
+            List<String> without = adjustedWithout.get(key(toLat, toLon));
+            if (without != null && Rd5.missing(segmentDir, without).size() < without.size()) forgetStandIn(key(toLat, toLon));
             double[] known = adjusted.get(key(toLat, toLon));
             Route found = null;
             RouteException first = null;
@@ -169,7 +200,7 @@ public final class BRouterRouter implements Router {
                     found = attempt(ticket, fromLat, fromLon, known[0], known[1], options, heading);
                 } catch (RouteException e) {
                     if (e.reason != RouteException.Reason.NO_ROUTE) throw e;
-                    adjusted.remove(key(toLat, toLon));
+                    forgetStandIn(key(toLat, toLon));
                 }
             }
             if (found == null) {
@@ -178,6 +209,16 @@ public final class BRouterRouter implements Router {
                 } catch (RouteException e) {
                     first = e;
                 }
+            }
+            // a rider who avoids toll roads but is on one: the way off it, not a route from the street beside it
+            if (heading != null && options != null && options.avoidTolls && (found != null
+                    ? dev.hodegos.geo.Geo.distance(fromLat, fromLon, found.lat(0), found.lon(0)) > START_SNAP_M : first.reason == RouteException.Reason.NO_ROUTE)) {
+                String way = firstWay, error = engineError;
+                double[] to = adjusted.get(key(toLat, toLon));
+                Route off = to == null ? offTollRoad(ticket, found, fromLat, fromLon, toLat, toLon, options, heading)
+                        : offTollRoad(ticket, found, fromLat, fromLon, to[0], to[1], options, heading);
+                if (off != null) found = off;
+                else { firstWay = way; engineError = error; }
             }
             if (found == null) {
                 boolean edge = first.reason == RouteException.Reason.NO_DATA;
@@ -194,7 +235,9 @@ public final class BRouterRouter implements Router {
             // riding one way, the route sets off the other way on a one-way road: it began on the other carriageway
             if (heading != null && !found.startsWithUturn() && RouteMatcher.diff(heading, found.startBearing()) >= START_UTURN_DEG && oneWay(firstWay)) {
                 String way = firstWay;
-                Route own = ownCarriageway(ticket, found, way, fromLat, fromLon, toLat, toLon, options, heading);
+                double[] to = adjusted.get(key(toLat, toLon));      // where "found" really ends, when the place itself cannot be routed to
+                Route own = to == null ? ownCarriageway(ticket, found, way, fromLat, fromLon, toLat, toLon, options, heading)
+                        : ownCarriageway(ticket, found, way, fromLat, fromLon, to[0], to[1], options, heading);
                 if (own != null) found = own;
                 else firstWay = way;
             }
@@ -215,6 +258,11 @@ public final class BRouterRouter implements Router {
             }
             return named(route);
         }
+    }
+
+    private void forgetStandIn(String key) {
+        adjusted.remove(key);
+        adjustedWithout.remove(key);
     }
 
     /** The route with street names from {@link #names}; the route as it is when there are none or naming fails. */
@@ -259,15 +307,17 @@ public final class BRouterRouter implements Router {
     /**
      * The route from the carriageway the rider is on: asked for again from places to the right and to the left
      * of where "wrong" began (the other carriageway of a divided road lies beside it), and taken when it sets
-     * off the way the rider is going on a road of the same kind. Null when there is none.
+     * off the way the rider is going on a road of the same kind. Null when there is none, also when a try ran
+     * out of time or memory: "wrong" is still a route, so only a cancel ends the call.
      */
     private Route ownCarriageway(long ticket, Route wrong, String wrongWay, double fromLat, double fromLon, double toLat, double toLon,
                                  RouteOptions options, double heading) throws RouteException {
         long deadline = System.nanoTime() + NUDGE_BUDGET_MS * 1_000_000L;
         String kind = tagValue(wrongWay, "highway");
+        beside:
         for (double d : CARRIAGEWAY_NUDGE_M) {
             for (int side = 1; side >= -1; side -= 2) {
-                if (System.nanoTime() > deadline) return null;
+                if (System.nanoTime() > deadline) break beside;
                 double[] p = offset(wrong.lat(0), wrong.lon(0), heading + side * 90, d);
                 if (!dev.hodegos.geo.Geo.valid(p[0], p[1]) || !Rd5.missing(segmentDir, java.util.Collections.singletonList(Rd5.tileName(p[0], p[1]))).isEmpty()) continue;
                 try {
@@ -275,14 +325,16 @@ public final class BRouterRouter implements Router {
                     if (RouteMatcher.diff(heading, r.startBearing()) <= CARRIAGEWAY_AGREE_DEG && tagValue(firstWay, "highway").equals(kind)
                             && dev.hodegos.geo.Geo.distance(p[0], p[1], r.lat(0), r.lon(0)) <= d) return r;
                 } catch (RouteException x) {
-                    if (x.reason != RouteException.Reason.NO_ROUTE && x.reason != RouteException.Reason.NO_DATA) throw x;
+                    if (x.reason == RouteException.Reason.CANCELLED) throw x;
+                    if (x.reason != RouteException.Reason.NO_ROUTE && x.reason != RouteException.Reason.NO_DATA) return null;
                 }
             }
         }
         // The engine does not see a way whose stretch here began in a map cell it has not read (cells of 1/32
         // degree; it reads the neighbour only within 250 m of the border), so the rider's own carriageway can
         // be invisible to it. The next stretch of that carriageway, a little ahead, is not: begin there, with a
-        // straight line from the rider to it.
+        // straight line from the rider to it. With time of its own: on a long route the tries above use up theirs.
+        deadline = System.nanoTime() + NUDGE_BUDGET_MS * 1_000_000L;
         for (double ahead : CARRIAGEWAY_AHEAD_M) {
             if (System.nanoTime() > deadline) return null;
             double[] p = offset(fromLat, fromLon, heading, ahead);
@@ -293,10 +345,58 @@ public final class BRouterRouter implements Router {
                         && dev.hodegos.geo.Geo.distance(p[0], p[1], r.lat(0), r.lon(0)) <= CARRIAGEWAY_NUDGE_M[CARRIAGEWAY_NUDGE_M.length - 1])
                     return r.startingAt(fromLat, fromLon);
             } catch (RouteException x) {
-                if (x.reason != RouteException.Reason.NO_ROUTE && x.reason != RouteException.Reason.NO_DATA) throw x;
+                if (x.reason == RouteException.Reason.CANCELLED) throw x;
+                if (x.reason != RouteException.Reason.NO_ROUTE && x.reason != RouteException.Reason.NO_DATA) return null;
             }
         }
         return null;
+    }
+
+    /**
+     * The route of a rider who is on a toll road although toll roads are avoided (the engine cannot begin on a
+     * road that is ruled out): toll roads are then only made expensive. It ends where "beside" (the route without them)
+     * ends: the place itself may lie next to a toll road, which would then be the end. Null unless it begins on a toll
+     * road where the rider is, nearer than "beside" does, and sets off the way the rider is going.
+     */
+    private Route offTollRoad(long ticket, Route beside, double fromLat, double fromLon, double toLat, double toLon, RouteOptions options, double heading)
+            throws RouteException {
+        RouteOptions leave = options.leavingTolls();
+        double near = beside == null ? OffRoute.OFF_MIN_M
+                : Math.min(OffRoute.OFF_MIN_M, dev.hodegos.geo.Geo.distance(fromLat, fromLon, beside.lat(0), beside.lon(0)) / 2);
+        if (beside != null) {
+            toLat = beside.lat(beside.size() - 1);
+            toLon = beside.lon(beside.size() - 1);
+        }
+        try {
+            limitMs = ON_TOLL_MS;
+            if (!onTollRoad(ticket, near, fromLat, fromLon, leave, heading)) return null;
+            limitMs = LEAVE_TOLL_MS;
+            Route r = attempt(ticket, fromLat, fromLon, toLat, toLon, leave, heading);
+            if (hasTag(firstWay, "toll=yes") && oneWay(firstWay) && RouteMatcher.diff(heading, r.startBearing()) >= START_UTURN_DEG)
+                r = ownCarriageway(ticket, r, firstWay, fromLat, fromLon, toLat, toLon, leave, heading);
+            return r == null || !hasTag(firstWay, "toll=yes") || RouteMatcher.diff(heading, r.startBearing()) > CARRIAGEWAY_AGREE_DEG
+                    || dev.hodegos.geo.Geo.distance(fromLat, fromLon, r.lat(0), r.lon(0)) > near ? null : r;
+        } catch (RouteException e) {
+            if (e.reason == RouteException.Reason.CANCELLED) throw e;
+            return null;
+        } finally {
+            limitMs = Long.MAX_VALUE;
+        }
+    }
+
+    /** Is the road at the rider's place, no further than "near" metres away, a toll road? Asked with a short route, which takes a moment. */
+    private boolean onTollRoad(long ticket, double near, double lat, double lon, RouteOptions leave, double heading) throws RouteException {
+        for (double ahead : ON_TOLL_AHEAD_M) {
+            double[] p = offset(lat, lon, heading, ahead);
+            if (!dev.hodegos.geo.Geo.valid(p[0], p[1]) || !Rd5.missing(segmentDir, java.util.Collections.singletonList(Rd5.tileName(p[0], p[1]))).isEmpty()) continue;
+            try {
+                Route r = attempt(ticket, lat, lon, p[0], p[1], leave, heading);
+                return hasTag(firstWay, "toll=yes") && dev.hodegos.geo.Geo.distance(lat, lon, r.lat(0), r.lon(0)) <= near;
+            } catch (RouteException e) {
+                if (e.reason == RouteException.Reason.CANCELLED) throw e;
+            }
+        }
+        return false;
     }
 
     /**
@@ -324,8 +424,9 @@ public final class BRouterRouter implements Router {
                         Route r = dest ? attempt(ticket, fromLat, fromLon, p[0], p[1], options, heading)
                                 : attempt(ticket, p[0], p[1], toLat, toLon, options, heading);
                         if (dest) {
-                            if (adjusted.size() >= 16) adjusted.remove(adjusted.keySet().iterator().next());
+                            if (adjusted.size() >= 16) forgetStandIn(adjusted.keySet().iterator().next());
                             adjusted.put(key(toLat, toLon), p);
+                            if (edgeTiles != null) adjustedWithout.put(key(toLat, toLon), edgeTiles);
                         }
                         return r;
                     } catch (RouteException x) {
@@ -370,6 +471,24 @@ public final class BRouterRouter implements Router {
         return out;
     }
 
+    /** Tiles the straight line between the two places runs in for {@link #BETWEEN_MIN_M} or more that are not on the phone (and exist, as far as known), in the order of the ride. */
+    private List<String> missingBetween(double fromLat, double fromLon, double toLat, double toLon) {
+        double dLon = toLon - fromLon;
+        if (dLon > 180) dLon -= 360; else if (dLon < -180) dLon += 360;
+        double length = dev.hodegos.geo.Geo.distance(fromLat, fromLon, toLat, toLon);
+        int steps = (int) Math.max(1, Math.min(4000, Math.ceil(length / 1000)));
+        Map<String, Integer> in = new java.util.LinkedHashMap<>();
+        for (int i = 0; i < steps; i++) {
+            double t = (i + 0.5) / steps, lon = fromLon + dLon * t;
+            in.merge(Rd5.tileName(fromLat + (toLat - fromLat) * t, lon >= 180 ? lon - 360 : lon < -180 ? lon + 360 : lon), 1, Integer::sum);
+        }
+        in.values().removeIf(n -> n * length / steps < BETWEEN_MIN_M);
+        List<String> out = Rd5.missing(segmentDir, in.keySet());
+        java.util.Collection<String> exist = existingTiles;
+        if (exist != null) out.retainAll(exist);
+        return out;
+    }
+
     /** The route, unless it is an absurd detour that a tile missing beside the two ends explains: then NO_DATA naming the tile. */
     private Route believed(Route r, double fromLat, double fromLon, double toLat, double toLon) throws RouteException {
         double straight = dev.hodegos.geo.Geo.distance(fromLat, fromLon, toLat, toLon);
@@ -405,8 +524,8 @@ public final class BRouterRouter implements Router {
         return best;
     }
 
-    /** One run of the engine. On failure the engine's own message is left in engineError. */
-    private Route attempt(long ticket, double fromLat, double fromLon, double toLat, double toLon, RouteOptions options, Double heading)
+    /** One run of the engine. On failure the engine's own message is left in engineError. (Not private: the self-tests put failures here.) */
+    protected Route attempt(long ticket, double fromLat, double fromLon, double toLat, double toLon, RouteOptions options, Double heading)
             throws RouteException {
         engineError = null;
         checkCancelled(ticket);
@@ -416,10 +535,13 @@ public final class BRouterRouter implements Router {
         rc.memoryclass = memoryClassMb;
         RouteOptions o = options == null ? RouteOptions.DEFAULT : options;
         Map<String, String> kv = new HashMap<>();
-        // the profile's switches (hodegos-moto.brf: avoid_motorways, avoid_toll, avoid_unpaved)
-        kv.put("avoid_motorways", o.avoidMotorways ? "1" : "0");
-        kv.put("avoid_toll", o.avoidTolls ? "1" : "0");
-        kv.put("avoid_unpaved", o.avoidUnpaved ? "1" : "0");
+        // the profile's switches (hodegos-moto.brf: avoid_motorways, avoid_toll, leave_toll, avoid_unpaved)
+        // Only those that are on (the profile has them off): BRouter keeps the last profile by the sum of the
+        // hash codes here, and with a "0" for the others any two sets of the same size would be taken for one.
+        if (o.avoidMotorways) kv.put("avoid_motorways", "1");
+        if (o.avoidTolls) kv.put("avoid_toll", "1");
+        if (o.leavingTolls) kv.put("leave_toll", "1");
+        if (o.avoidUnpaved) kv.put("avoid_unpaved", "1");
         rc.keyValues = kv;
         if (heading != null) {
             // BRouter's start direction: the first turn is costed as if arriving on this bearing
@@ -438,7 +560,7 @@ public final class BRouterRouter implements Router {
             engine.quite = true;                // [sic] BRouter's "quiet": do not print the track
             running = engine;
             checkCancelled(ticket);             // a cancel() that came before the engine was there to be stopped
-            engine.doRun(timeoutMs);
+            engine.doRun(Math.min(timeoutMs, limitMs));
             track = engine.getFoundTrack();
             error = engine.getErrorMessage();
         } catch (RouteException e) {
@@ -541,7 +663,7 @@ public final class BRouterRouter implements Router {
      * point where it is left and the direction of its exit as ridden round the ring; hints the engine puts on
      * the roundabout or on its exit are dropped (they are the roundabout itself). The time on unpaved ways is
      * the distance at a speed a scooter rides there ({@link #unpavedKmh}), not the engine's: the profile makes
-     * those ways expensive by giving them a walking speed. heading: the direction of travel the route was
+     * those ways dearer than they are by giving them a lower speed. heading: the direction of travel the route was
      * asked with, or null; a route that sets off the other way begins with a U-turn, unless its first way is
      * one-way ({@link #oneWay}) or it begins more than {@link #START_SNAP_M} from the place asked for.
      */
@@ -569,21 +691,33 @@ public final class BRouterRouter implements Router {
         int hints = HodegosTrackAccess.hintCount(track);
         for (int i = 0; i < hints; i++) {
             int exit = HodegosTrackAccess.roundaboutExit(track, i);
+            boolean counted = true;
             int type = maneuverType(HodegosTrackAccess.command(track, i), HodegosTrackAccess.wayBefore(track, i), HodegosTrackAccess.wayAfter(track, i));
             int at = HodegosTrackAccess.indexInTrack(track, i);
             if (type == Maneuver.NONE || at < 0 || at >= n) continue;
+            if (type == Maneuver.UTURN) {
+                // a small bend and the roundabout after it, added up by the engine to a U-turn: the roundabout it is
+                int in = ringAhead(track, along, at);
+                double bend = in > 0 ? bend(lat, lon, along, at, in > at ? in : n - 1) : 0;
+                if (in > 0 && Math.abs(bend) < RING_UTURN_BEND_DEG) {
+                    if (in > at && Math.abs(bend) >= RING_TURN_BEND_DEG) all.add(new Maneuver(at, bend < 0 ? Maneuver.LEFT : Maneuver.RIGHT));
+                    type = Maneuver.ROUNDABOUT;
+                    at = in;
+                    exit = dev.hodegos.geo.DrivingSide.left(lat[at], lon[at]) ? -1 : 1;     // only its sign is used
+                    counted = false;
+                }
+            }
             if (type != Maneuver.ROUNDABOUT) { all.add(new Maneuver(at, type)); continue; }
             // the hint is at the entry; the roundabout lasts while the way ridden is one
             int out = at;
             while (out + 1 < n && HodegosTrackAccess.onRoundabout(track, out + 1)) out++;
             float turn = Float.NaN;
-            if (out > at && out < n - 1 && at > 0) {
-                int before = at, after = out;
-                while (before > 0 && along[at] - along[before] < ROUNDABOUT_ARM_M) before--;
-                while (after < n - 1 && along[after] - along[out] < ROUNDABOUT_ARM_M) after++;
-                turn = ringTurn(lat, lon, before, at, out, after, exit < 0);
-            }
-            all.add(new Maneuver(at, type, Math.abs(exit), exit < 0, null, null, out, turn));
+            int before = at, after = out;
+            while (before > 0 && along[at] - along[before] < ROUNDABOUT_ARM_M) before--;
+            while (after < n - 1 && along[after] - along[out] < ROUNDABOUT_ARM_M) after++;
+            boolean clockwise = clockwise(lat, lon, before, at, out, after, exit < 0);
+            if (out > at && out < n - 1 && at > 0) turn = ringTurn(lat, lon, before, at, out, after, clockwise);
+            all.add(new Maneuver(at, type, counted ? Math.abs(exit) : 0, clockwise, null, null, out, turn));
         }
         List<Maneuver> ms = new ArrayList<>();
         for (Maneuver m : all) {
@@ -598,6 +732,23 @@ public final class BRouterRouter implements Router {
             }
             if (!drop) ms.add(m);
         }
+        // the engine passes a fork of a motorway without a word when the way taken bends only a little
+        List<Maneuver> forks = new ArrayList<>();
+        List<String> tags = new ArrayList<>();
+        List<Float> turns = new ArrayList<>();
+        for (int i = 1; i < n - 1; i++) {
+            String before = HodegosTrackAccess.wayAt(track, i);
+            if (!isFast(before)) continue;
+            tags.clear();
+            turns.clear();
+            HodegosTrackAccess.waysFrom(track, i, tags, turns);
+            int type = fork(before, tags, turns);
+            if (type == Maneuver.NONE) continue;
+            boolean said = false;
+            for (Maneuver m : ms) said |= Math.abs(along[m.index] - along[i]) <= FORK_CLEAR_M || i > m.index && along[i] - along[m.throughIndex] <= FORK_CLEAR_M;
+            if (!said) forks.add(new Maneuver(i, type));
+        }
+        ms.addAll(forks);
         kinds[n - 1] = (byte) Names.ANY;
         Route plain = new Route(lat, lon, sec, ms).withKinds(kinds);
         if (heading == null || plain.totalMeters <= 0 || RouteMatcher.diff(heading, plain.startBearing()) < START_UTURN_DEG) return plain;
@@ -614,6 +765,38 @@ public final class BRouterRouter implements Router {
     }
 
     /**
+     * The instruction for a fork of a motorway or trunk road; NONE when there is no fork: the road ridden, the way
+     * taken and another way are all such roads (a ramp or a roundabout is none), both about straight on. before: the tags of the road
+     * ridden; tags and turns: of the ways that go on, the one taken first ({@link HodegosTrackAccess#waysFrom}).
+     */
+    public static int fork(String before, List<String> tags, List<Float> turns) {
+        if (tags.size() < 2 || !canFork(before) || !canFork(tags.get(0)) || Math.abs(turns.get(0)) > FORK_MAX_DEG) return Maneuver.NONE;
+        boolean left = false, right = false;
+        for (int i = 1; i < tags.size(); i++) {
+            double turn = Math.abs(turns.get(i));
+            if (!canFork(tags.get(i)) || turn > FORK_MAX_DEG || turn - Math.abs(turns.get(0)) > FORK_ASIDE_DEG) continue;
+            if (turns.get(i) < turns.get(0)) left = true; else right = true;
+        }
+        return left && right ? Maneuver.STRAIGHT : left ? Maneuver.KEEP_RIGHT : right ? Maneuver.KEEP_LEFT : Maneuver.NONE;
+    }
+
+    private static boolean canFork(String tags) { return isFast(tags) && !hasTag(tags, "junction=roundabout"); }
+
+    /** The point within {@link #RING_UTURN_M} from point "at" on where the route comes onto a roundabout; -1 when there is none. */
+    private static int ringAhead(OsmTrack track, double[] along, int at) {
+        for (int i = at; i < along.length - 1 && along[i] - along[at] <= RING_UTURN_M; i++) if (HodegosTrackAccess.onRoundabout(track, i + 1)) return i;
+        return -1;
+    }
+
+    /** How much the route bends at a point, -180 to 180 degrees, right positive: the road in against the road out (as far as point "end"). */
+    private static double bend(double[] lat, double[] lon, double[] along, int at, int end) {
+        int in = at, out = at;
+        while (in > 0 && along[at] - along[in] < ROUNDABOUT_ARM_M) in--;
+        while (out < end && along[out] - along[at] < ROUNDABOUT_ARM_M) out++;
+        return in == at || out == at ? 0 : signed(dev.hodegos.geo.Geo.bearing(lat[at], lon[at], lat[out], lon[out]) - dev.hodegos.geo.Geo.bearing(lat[in], lon[in], lat[at], lon[at]));
+    }
+
+    /**
      * The direction of a roundabout's exit as the arrow shows it ({@link Maneuver#exitTurn}), from the way
      * actually ridden: the direction changes from the road in (point "before" to "at"), round the ring ("at"
      * to "out") and onto the road out ("out" to "after") are added up, so a ride nearly all the way round is
@@ -622,15 +805,34 @@ public final class BRouterRouter implements Router {
      * (anticlockwise in right-hand traffic), so turning back is drawn as nearly a full circle.
      */
     public static float ringTurn(double[] lat, double[] lon, int before, int at, int out, int after, boolean leftHand) {
-        double prev = dev.hodegos.geo.Geo.bearing(lat[before], lon[before], lat[at], lon[at]), turned = 0;
+        double[] t = turned(lat, lon, before, at, out, after);
+        return ringTurn(t[0] + t[1], leftHand);
+    }
+
+    /**
+     * Is the roundabout driven clockwise (left-hand traffic)? What the way ridden round it shows: the ring bends to
+     * the right. On a stretch of the ring too short to tell, the turns onto it and off it, which both go to the side
+     * one drives on. When neither says it, the engine's word (its sign mixes the two and is wrong now and then).
+     */
+    public static boolean clockwise(double[] lat, double[] lon, int before, int at, int out, int after, boolean engine) {
+        double[] t = turned(lat, lon, before, at, out, after);
+        return Math.abs(t[1]) >= RING_BEND_DEG ? t[1] > 0 : Math.abs(t[0]) >= RING_BEND_DEG ? t[0] < 0 : engine;
+    }
+
+    /** Direction changes in degrees, clockwise positive: {onto the ring and off it, on the ring itself}. */
+    private static double[] turned(double[] lat, double[] lon, int before, int at, int out, int after) {
+        double[] t = new double[2];
+        double prev = before == at ? Double.NaN : dev.hodegos.geo.Geo.bearing(lat[before], lon[before], lat[at], lon[at]);
+        boolean ring = false;
         for (int k = at; k < out; k++) {
             if (dev.hodegos.geo.Geo.distance(lat[k], lon[k], lat[k + 1], lon[k + 1]) < 0.5) continue;
             double b = dev.hodegos.geo.Geo.bearing(lat[k], lon[k], lat[k + 1], lon[k + 1]);
-            turned += signed(b - prev);
+            if (!Double.isNaN(prev)) t[ring ? 1 : 0] += signed(b - prev);
+            ring = true;
             prev = b;
         }
-        turned += signed(dev.hodegos.geo.Geo.bearing(lat[out], lon[out], lat[after], lon[after]) - prev);
-        return ringTurn(turned, leftHand);
+        if (after != out && !Double.isNaN(prev)) t[0] += signed(dev.hodegos.geo.Geo.bearing(lat[out], lon[out], lat[after], lon[after]) - prev);
+        return t;
     }
 
     /** As above from the sum of the direction changes, degrees, clockwise positive (turning back in right-hand traffic: about -180). */
@@ -650,7 +852,7 @@ public final class BRouterRouter implements Router {
 
     /**
      * The speed in km/h a scooter rides a way whose speed in the routing profile is a cost, not a speed (unpaved
-     * surfaces, rough tracks: hodegos-moto.brf gives them 1 to 10 km/h so that they are avoided); 0 for every
+     * surfaces, rough tracks: hodegos-moto.brf gives them less than is ridden there, so that a paved road wins); 0 for every
      * other way, whose time is the engine's. The way's own speed limit, when it has one, is not exceeded.
      */
     public static double unpavedKmh(String tags) {

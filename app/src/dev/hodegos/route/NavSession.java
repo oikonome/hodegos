@@ -415,7 +415,9 @@ public final class NavSession {
     private void install(Route r, boolean reroute, double toLat, double toLon) {
         route = r;
         matcher = new RouteMatcher(r);
+        Guide before = guide;
         guide = new Guide(r, miles, zone, clock24);
+        if (reroute && before != null) guide.keepPace(before);
         destGapM = dev.hodegos.geo.Geo.distance(r.lat(r.size() - 1), r.lon(r.size() - 1), toLat, toLon);
         lastError = null;
         firstFailures = 0;

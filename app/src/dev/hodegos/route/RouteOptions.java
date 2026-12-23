@@ -6,9 +6,17 @@ public final class RouteOptions {
 
     public final boolean avoidMotorways, avoidTolls, avoidUnpaved;
 
-    public RouteOptions(boolean avoidMotorways, boolean avoidTolls, boolean avoidUnpaved) {
+    /** Only within the router: the rider is on a toll road, so with avoidTolls such roads are left soon rather than ruled out. */
+    final boolean leavingTolls;
+
+    public RouteOptions(boolean avoidMotorways, boolean avoidTolls, boolean avoidUnpaved) { this(avoidMotorways, avoidTolls, avoidUnpaved, false); }
+
+    private RouteOptions(boolean avoidMotorways, boolean avoidTolls, boolean avoidUnpaved, boolean leavingTolls) {
+        this.leavingTolls = leavingTolls;
         this.avoidMotorways = avoidMotorways;
         this.avoidTolls = avoidTolls;
         this.avoidUnpaved = avoidUnpaved;
     }
+
+    RouteOptions leavingTolls() { return new RouteOptions(avoidMotorways, avoidTolls, avoidUnpaved, true); }
 }

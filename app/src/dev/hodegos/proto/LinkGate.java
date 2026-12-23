@@ -73,7 +73,7 @@ public final class LinkGate {
 
     /** Why a claim failed, in words for the user. */
     public static String busyText(String owner) {
-        if (NAVIGATION.equals(owner)) return "Navigation is showing on the dash. End the route first, then send again.";
+        if (NAVIGATION.equals(owner)) return "Navigation is showing on the dash. End the route first, then try again.";
         if (FACES.equals(owner)) return "Another design is being sent. Wait for it to finish.";
         return "The dash is busy.";
     }

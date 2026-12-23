@@ -1,5 +1,6 @@
 package dev.hodegos;
 
+import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Context;
@@ -39,6 +40,22 @@ final class Perms {
         return Config.p(a).getBoolean(key(perm), false) && !a.shouldShowRequestPermissionRationale(perm);
     }
 
+    /**
+     * Forget past refusals of what is allowed now. Allowed in the phone's settings, it never came through noteResult;
+     * when Android later takes it back (an unused app, "Ask every time"), it asks again, and so must Hodegos.
+     */
+    static void forgetGranted(Context c) {
+        android.content.SharedPreferences prefs = Config.p(c);
+        android.content.SharedPreferences.Editor e = null;
+        for (String p : new String[]{Manifest.permission.BLUETOOTH_CONNECT, Manifest.permission.BLUETOOTH_SCAN, Manifest.permission.POST_NOTIFICATIONS,
+                Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION, Manifest.permission.ACCESS_BACKGROUND_LOCATION}) {
+            if (!prefs.contains(key(p)) && !prefs.contains(countKey(p)) || !granted(c, p)) continue;
+            if (e == null) e = prefs.edit();
+            e.remove(key(p)).remove(countKey(p));
+        }
+        if (e != null) e.apply();
+    }
+
     static boolean anyBlocked(Activity a, String... perms) {
         for (String p : perms) if (blocked(a, p)) return true;
         return false;
@@ -63,6 +80,12 @@ final class Perms {
     /** What to do on the settings page, for a row or a dialog. name = the permission as Android's settings call it. */
     static String blockedText(String name) {
         return "Android no longer asks. In the phone's settings: Permissions, " + name + ", Allow.";
+    }
+
+    /** The same for precise location. With approximate location allowed, "Allow" is set already: what is missing is a switch below it. */
+    static String blockedLocationText(Context c) {
+        return ParkedSpot.hasPermission(c) && !ParkedSpot.hasFine(c)
+                ? "Android no longer asks. In the phone's settings: Permissions, Location, switch on \"Use precise location\"." : blockedText("Location");
     }
 
     /**
@@ -92,11 +115,32 @@ final class Perms {
         a.requestPermissions(perms, code);
     }
 
+    /** The app's page in the phone's settings. */
+    static Intent appSettings(Context c) {
+        return new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", c.getPackageName(), null));
+    }
+
     static void openAppSettings(Activity a) {
         try {
-            a.startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", a.getPackageName(), null)));
+            a.startActivity(appSettings(a));
         } catch (RuntimeException e) {
             try { a.startActivity(new Intent(Settings.ACTION_SETTINGS)); } catch (RuntimeException ignored) {}
+        }
+    }
+
+    // ---------------------------------------------------------------- battery use "Restricted"
+
+    /** The setting's name differs: "Restricted" beside "Optimized" up to Android 13, a switch "Allow background usage" after it. */
+    static final String RESTRICTED = "Battery use is restricted, so Hodegos may not start at key on. In the phone's settings: Battery, allow background usage or choose \"Optimized\".";
+
+    /** Android keeps the app from starting in the background (Android 9+): at key on nothing happens, and nothing reports an error. */
+    static boolean backgroundRestricted(Context c) {
+        if (Build.VERSION.SDK_INT < 28) return false;
+        try {
+            android.app.ActivityManager am = c.getSystemService(android.app.ActivityManager.class);
+            return am != null && am.isBackgroundRestricted();
+        } catch (RuntimeException e) {
+            return false;
         }
     }
 
@@ -114,6 +158,25 @@ final class Perms {
             return Settings.Secure.getInt(c.getContentResolver(), Settings.Secure.LOCATION_MODE, Settings.Secure.LOCATION_MODE_OFF) != Settings.Secure.LOCATION_MODE_OFF;
         } catch (RuntimeException e) {
             return true;        // cannot tell: let the scan try
+        }
+    }
+
+    /** Battery Saver is on and, on this phone, stops all positions while the screen is off (Android 9+; the provider still counts as on). */
+    static boolean saverStopsGps(Context c) {
+        if (Build.VERSION.SDK_INT < 28) return false;
+        try {
+            android.os.PowerManager pm = c.getSystemService(android.os.PowerManager.class);
+            int mode = pm == null || !pm.isPowerSaveMode() ? 0 : pm.getLocationPowerSaveMode();
+            return mode == android.os.PowerManager.LOCATION_MODE_GPS_DISABLED_WHEN_SCREEN_OFF || mode == android.os.PowerManager.LOCATION_MODE_ALL_DISABLED_WHEN_SCREEN_OFF;
+        } catch (RuntimeException e) {
+            return false;
+        }
+    }
+
+    static void openSaverSettings(Activity a) {
+        try { a.startActivity(new Intent(Settings.ACTION_BATTERY_SAVER_SETTINGS)); }
+        catch (RuntimeException e) {
+            try { a.startActivity(new Intent(Settings.ACTION_SETTINGS)); } catch (RuntimeException ignored) {}
         }
     }
 

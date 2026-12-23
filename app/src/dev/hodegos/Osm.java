@@ -56,6 +56,7 @@ final class Osm {
     // ---------------------------------------------------------------- a running navigation
     static boolean active() { return OsmNavSource.get().active(); }
     static boolean paused() { return OsmNavSource.get().paused(); }
+    static boolean mayAutoResume() { return OsmNavSource.get().mayAutoResume(); }
     static void stop() { OsmNavSource.get().stop(); }
     static void clearEnded() { OsmNavSource.get().clearEnded(); }
     static boolean resume(Context c) { return OsmNavSource.get().resume(c); }
@@ -64,8 +65,11 @@ final class Osm {
 
     // ---------------------------------------------------------------- what the app and the dash service tell it
     static void appStarted(Context c) { OsmNavSource.get().appStarted(c); }
+    static void screensShown() { OsmNavSource.get().screensShown(); }
     static void screensGone() { OsmNavSource.get().screensGone(); }
     static void serviceGone() { OsmNavSource.get().serviceGone(); }
+    static void keyOff() { OsmNavSource.get().keyOff(); }
+    static void keyOn() { OsmNavSource.get().keyOn(); }
     static void dashConnected(Context c) { OsmNavSource.get().dashConnected(c); }
 
     /** The Navigate screen, opened by "Resume" of the "Navigation paused" notification: now that a screen is in front, go on. */
@@ -120,7 +124,11 @@ final class Osm {
         }
         View view() { return map; }
         /** The credit the map's license asks for; a tap runs the listener. */
-        View credit(Activity a, View.OnClickListener l) { return Ui.mapCredit(a, l); }
+        View credit(Activity a, View.OnClickListener l) {
+            android.widget.FrameLayout c = Ui.mapCredit(a, l);
+            map.setCredit(c);
+            return c;
+        }
         String copyrightUrl() { return dev.hodegos.geo.Tiles.COPYRIGHT_URL; }
         void setOnMoved(Runnable r) { map.setOnMoved(r); }
         void setMiles(boolean m) { map.setMiles(m); }

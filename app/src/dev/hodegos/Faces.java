@@ -3,11 +3,14 @@ package dev.hodegos;
 import android.content.Context;
 import android.content.SharedPreferences;
 import dev.hodegos.proto.Dash;
+import dev.hodegos.proto.DashAnswer;
 import dev.hodegos.proto.FileTransfer;
 import dev.hodegos.proto.Hex;
 import dev.hodegos.proto.LinkGate;
 import dev.hodegos.proto.Proto;
+import dev.hodegos.proto.QueueRetry;
 import dev.hodegos.theme.DesignStore;
+import dev.hodegos.theme.Designs;
 import dev.hodegos.theme.ThemePackage;
 import dev.hodegos.theme.ThemeSpec;
 import java.io.File;
@@ -15,8 +18,9 @@ import java.io.IOException;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
-import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -39,7 +43,7 @@ final class Faces {
         void done(boolean ok, String text);
     }
 
-    private static final ExecutorService worker = Executors.newSingleThreadExecutor(r -> {
+    private static final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "hodegos-faces");
         t.setDaemon(true);
         return t;
@@ -122,6 +126,24 @@ final class Faces {
     /** Send this design when the dash next connects (or, when it is connected but busy, as soon as it is free). */
     static void queue(Context c, ThemeSpec s) { p(c).edit().putString("pending." + s.kind, s.toJson()).remove("pending_error." + s.kind).apply(); }
 
+    /** The dash's unit became known or changed: a built-in speedometer that waits to be sent, or is shown in the app, gets it. */
+    static void adoptUnit(Context c) {
+        for (String key : new String[]{"pending." + ThemeSpec.SPEEDOMETER, "sel." + ThemeSpec.SPEEDOMETER}) {
+            ThemeSpec s = spec(c, key);
+            if (Designs.adoptUnit(s)) p(c).edit().putString(key, s.toJson()).apply();
+        }
+    }
+
+    /**
+     * What is under the photo on one of the user's own designs, for "Remove photo". Kept here and not in the
+     * design, which may be shared.
+     */
+    static void keepBackground(Context c, String id, String mode) { p(c).edit().putString("under." + id, mode).apply(); }
+
+    static void forgetBackground(Context c, String id) { p(c).edit().remove("under." + id).apply(); }
+
+    static String backgroundUnder(Context c, ThemeSpec s) { return Designs.backgroundUnder(s, p(c).getString("under." + s.id, ThemeSpec.BG_SOLID)); }
+
     static void queuePhoto(Context c, String name) {
         if (name == null) return;
         p(c).edit().putString("pending." + PHOTO, name).remove("pending_error." + PHOTO).apply();
@@ -131,6 +153,12 @@ final class Faces {
 
     /** Why the queued face of this kind was given up ("" = no such thing): shown until the user sends or queues again. */
     static String pendingError(Context c, String kind) { return p(c).getString("pending_error." + kind, ""); }
+
+    /** Keep why a send (or a removal) failed when the screen that asked for it is gone: Home and Dash screens show it. */
+    static void keepError(Context c, String kind, String text) {
+        p(c).edit().putString("pending_error." + kind, text).apply();
+        DashService.notifyFaces();
+    }
 
     static void clearPendingError(Context c, String kind) { if (p(c).contains("pending_error." + kind)) p(c).edit().remove("pending_error." + kind).apply(); }
 
@@ -146,21 +174,6 @@ final class Faces {
 
     // ---------------------------------------------------------------- words for results
 
-    private static String words(String status, String what) {
-        if (status == null) status = "TIMEOUT";
-        if (status.startsWith("DONE:")) status = status.substring(5);
-        switch (status) {
-            case "TIMEOUT": return "The dash did not answer. Check that the key is on and try again.";
-            case "NO_MEMORY": return "The dash says it has no room for this " + what + ".";
-            case "BUSY": return "The dash says it is busy. Try again in a moment.";
-            case "MOVING": return "The dash refuses while the scooter is moving. Stop first.";
-            case "INVALID_STATE": return "The dash cannot take a " + what + " right now. Try again in a moment.";
-            case "INVALID_DATA": case "CORRUPT": case "INVALID_LENGTH":
-                return "The dash did not accept this " + what + " (it answered \"" + status.toLowerCase(java.util.Locale.US).replace('_', ' ') + "\").";
-            default: return "The dash answered \"" + status.toLowerCase(java.util.Locale.US).replace('_', ' ') + "\".";
-        }
-    }
-
     private static String notConnected() { return "Not connected to your dash."; }
 
     // ---------------------------------------------------------------- jobs
@@ -171,13 +184,6 @@ final class Faces {
     private static final class Refused extends Exception {
         final boolean permanent;
         Refused(String m, boolean permanent) { super(m); this.permanent = permanent; }
-    }
-
-    /** Statuses that can be different a moment later. */
-    private static boolean passing(String status) {
-        if (status == null) return true;
-        if (status.startsWith("DONE:")) status = status.substring(5);
-        return "TIMEOUT".equals(status) || "BUSY".equals(status) || "MOVING".equals(status) || "INVALID_STATE".equals(status);
     }
 
     /**
@@ -206,7 +212,7 @@ final class Faces {
                 permanent = e.permanent;
             } catch (IOException e) {
                 DashService.logLine("face upload failed: " + e.getMessage());
-                text = "The connection dropped. Send it again.";
+                text = "The connection dropped. Try again.";
             } catch (Throwable e) {
                 DashService.logLine("face upload failed: " + e);
                 text = "Could not prepare this design: " + (e.getMessage() != null ? e.getMessage() : e.getClass().getSimpleName()) + ".";
@@ -226,6 +232,7 @@ final class Faces {
             }
             try { cb.done(ok, text); }
             catch (Throwable t) { DashService.logLine("face callback: " + t); }
+            DashService.notifyFaces();      // no longer busy: Home and Dash screens say so
         });
     }
 
@@ -246,6 +253,17 @@ final class Faces {
      */
     private static FileTransfer.Result upload(Context ctx, String kind, Dash d, int location, byte[] contentId, List<FileTransfer.XFile> files,
                                               boolean sameAsApplied, Callback cb, String text) throws IOException, Refused {
+        try {
+            return uploadOrRefused(ctx, kind, d, location, contentId, files, sameAsApplied, cb, text);
+        } catch (FileTransfer.Refused e) {      // the link is fine: the dash took the task and then not a file of it
+            DashService.logLine("face upload 0x" + Integer.toHexString(location) + ": " + e.getMessage());
+            String st = Proto.statusName(e.status);
+            throw new Refused(DashAnswer.words(st, noun(kind)), !DashAnswer.passing(st));
+        }
+    }
+
+    private static FileTransfer.Result uploadOrRefused(Context ctx, String kind, Dash d, int location, byte[] contentId, List<FileTransfer.XFile> files,
+                                                       boolean sameAsApplied, Callback cb, String text) throws IOException, Refused {
         FileTransfer ft = new FileTransfer(d);
         FileTransfer.Result r = ft.uploadPackage(location, contentId, files, progress(cb, text));
         if ("EXIST".equals(r.status) && !sameAsApplied) {
@@ -254,7 +272,7 @@ final class Faces {
             // DEVICE = nothing was stored there
             if (!"OK".equals(st) && !"DEVICE".equals(st)) {
                 DashService.logLine("face remove before re-send: " + st);
-                throw new Refused(words(st, noun(kind)) + " Send it again.", !passing(st));
+                throw new Refused(DashAnswer.words(st, noun(kind)) + " Send it again.", !DashAnswer.passing(st));
             }
             p(ctx).edit().remove("face." + kind).remove("face." + kind + ".cid").apply();
             r = ft.uploadPackage(location, contentId, files, progress(cb, text));
@@ -263,7 +281,8 @@ final class Faces {
         return r;
     }
 
-    private static Job designJob(Context ctx, ThemeSpec design) {
+    /** before = what waited in the queue when the user tapped Send (null: nothing, or this is the queue's own turn). */
+    private static Job designJob(Context ctx, ThemeSpec design, String before) {
         ThemeSpec s = design.copy().normalize();
         String what = noun(s.kind);
         return (d, c) -> {
@@ -276,12 +295,10 @@ final class Faces {
             String was = p(ctx).getString("face." + s.kind + ".cid", "");
             c.progress("Sending to the dash\u2026", 10);
             FileTransfer.Result r = upload(ctx, s.kind, d, pkg.location, pkg.contentId, pkg.files, was.equals(pkg.contentIdHex()), c, "Sending to the dash\u2026");
-            if (!r.ok()) throw new Refused(words(r.status, what), !passing(r.status));
+            if (!r.ok()) throw new Refused(DashAnswer.words(r.status, what), !DashAnswer.passing(r.status));
             SharedPreferences.Editor ed = p(ctx).edit().putString("face." + s.kind, s.toJson()).putString("face." + s.kind + ".cid", pkg.contentIdHex())
                     .remove("pending_error." + s.kind);
-            // the queue entry is done with only if it is this design: one queued while this upload ran still has to go
-            ThemeSpec q = pending(ctx, s.kind);
-            if (q == null || q.toJson().equals(s.toJson())) ed.remove("pending." + s.kind);
+            if (QueueRetry.settled(waiting(ctx, s.kind), s.toJson(), before)) ed.remove("pending." + s.kind);
             ed.apply();
             String extra = "";
             if (ThemeSpec.WEATHER.equals(s.kind)) {
@@ -293,7 +310,13 @@ final class Faces {
         };
     }
 
-    private static Job photoJob(Context ctx, String name) {
+    /** The queued design as designs are written now, or null: comparable whatever version of the app stored it. */
+    private static String waiting(Context c, String kind) {
+        ThemeSpec q = pending(c, kind);
+        return q == null ? null : q.toJson();
+    }
+
+    private static Job photoJob(Context ctx, String name, String before) {
         return (d, c) -> {
             byte[] jpg = name == null ? null : store(ctx).readPhoto(name);
             if (jpg == null) throw new Refused("The photo is no longer on this phone. Choose it again.", true);
@@ -301,11 +324,10 @@ final class Faces {
             byte[] cid = FileTransfer.galleryId(List.of(x));
             c.progress("Sending to the dash\u2026", 10);
             FileTransfer.Result r = upload(ctx, PHOTO, d, Proto.LOC_GALLERY, cid, List.of(x), Hex.of(cid).equals(p(ctx).getString("face." + PHOTO + ".cid", "")), c, "Sending to the dash\u2026");
-            if (!r.ok()) throw new Refused(words(r.status, "photo"), !passing(r.status));
+            if (!r.ok()) throw new Refused(DashAnswer.words(r.status, "photo"), !DashAnswer.passing(r.status));
             SharedPreferences.Editor ed = p(ctx).edit().putString("face." + PHOTO, name).putString("face." + PHOTO + ".cid", Hex.of(cid))
                     .remove("pending_error." + PHOTO);
-            String q = pendingPhoto(ctx);
-            if (q == null || q.equals(name)) ed.remove("pending." + PHOTO);
+            if (QueueRetry.settled(pendingPhoto(ctx), name, before)) ed.remove("pending." + PHOTO);
             ed.apply();
             if ("EXIST".equals(r.status)) return "The dash already has this photo.";
             return "Done. The dash has your photo.";
@@ -315,13 +337,13 @@ final class Faces {
     /** Send a design to the dash now. */
     static void send(Context context, ThemeSpec design, Callback cb) {
         Context ctx = context.getApplicationContext();
-        submit(ctx, cb, null, null, designJob(ctx, design));
+        submit(ctx, cb, null, null, designJob(ctx, design, waiting(ctx, design.kind)));
     }
 
     /** Send a 480x480 JPEG (a file of the design store's photo folder) as the gallery photo. */
     static void sendPhoto(Context context, String name, Callback cb) {
         Context ctx = context.getApplicationContext();
-        submit(ctx, cb, null, null, photoJob(ctx, name));
+        submit(ctx, cb, null, null, photoJob(ctx, name, pendingPhoto(ctx)));
     }
 
     /** Clear a screen on the dash (it falls back to its own face). */
@@ -332,11 +354,13 @@ final class Faces {
             String st = new FileTransfer(d).remove(location(kind));
             DashService.logLine("face remove " + kind + ": " + st);
             // DEVICE = nothing was stored there
-            if (!"OK".equals(st) && !"DEVICE".equals(st)) throw new Refused(words(st, noun(kind)), !passing(st));
+            if (!"OK".equals(st) && !"DEVICE".equals(st)) throw new Refused(DashAnswer.words(st, noun(kind)), !DashAnswer.passing(st));
             p(ctx).edit().remove("face." + kind).remove("face." + kind + ".cid").remove("pending." + kind).remove("pending_error." + kind).apply();
             return "DEVICE".equals(st) ? "The dash had no custom " + noun(kind) + "." : "Removed. The dash shows its own " + noun(kind) + " again.";
         });
     }
+
+    private static final QueueRetry RETRY = new QueueRetry();
 
     /** Kinds whose queued send is waiting on the worker or running: a second trigger must not send them twice. */
     private static final Set<String> queuedInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -357,16 +381,16 @@ final class Faces {
                 @Override public void done(boolean ok, String text) {
                     queuedInFlight.remove(k);
                     DashService.logLine("queued " + noun(k) + ": " + text);
-                    DashService.notifyFaces();
                     // A trigger that came while this run was in flight was skipped (see queuedInFlight). If the
                     // user queued something else meanwhile, it is still waiting and nothing would send it until
-                    // the next connect: go again now. Only for an entry this run did not try, and only with the
-                    // link up and free, so a design the dash keeps refusing is not sent in a loop.
+                    // the next connect: go again now. An entry the dash cannot take just now (busy, the scooter
+                    // moving) goes again later, at a growing distance (QueueRetry). Both only with the link up and free.
                     try {
-                        String now = p(ctx).getString("pending." + k, null);
                         DashService svc = DashService.get();
-                        if (now != null && !now.equals(tried[0]) && svc != null && svc.isConnected()
-                                && DashService.GATE.owner() == null) sendPending(ctx);
+                        boolean free = svc != null && svc.isConnected() && DashService.GATE.owner() == null;
+                        long wait = RETRY.afterRun(ok, tried[0], p(ctx).getString("pending." + k, null), free);
+                        if (wait == 0) sendPending(ctx);
+                        else if (wait > 0) worker.schedule(() -> { RETRY.fired(); DashService.linkFree(); }, wait, TimeUnit.MILLISECONDS);
                     } catch (RuntimeException e) {
                         DashService.logLine("queued " + noun(k) + ": " + e);
                     }
@@ -375,11 +399,11 @@ final class Faces {
             submit(ctx, log, k, tried, (d, c) -> {
                 tried[0] = p(ctx).getString("pending." + k, null);
                 if (tried[0] == null) return "no longer queued";
-                if (PHOTO.equals(k)) return photoJob(ctx, tried[0]).run(d, c);
+                if (PHOTO.equals(k)) return photoJob(ctx, tried[0], null).run(d, c);
                 ThemeSpec s;
                 try { s = ThemeSpec.fromJson(tried[0]); } catch (RuntimeException e) { s = null; }
                 if (s == null) throw new Refused("The queued design could not be read.", true);
-                return designJob(ctx, s).run(d, c);
+                return designJob(ctx, s, null).run(d, c);
             });
         }
     }

@@ -9,6 +9,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.LongFunction;
 
 /**
  * What the user chose to keep on the phone: regions from the catalogue, "around me" circles and files fetched
@@ -40,6 +41,29 @@ public final class ChosenMaps {
     public List<Entry> all() { return new ArrayList<>(entries.values()); }
 
     public Entry get(String id) { return entries.get(id); }
+
+    /**
+     * An entry's name for the screen: two circles of one size at different places have the same name, so those get
+     * the day they were chosen, or the time too when that is the same day. day, time: how to write a moment (ms).
+     */
+    public String shownName(Entry e, LongFunction<String> day, LongFunction<String> time) {
+        long at = chosenAt(e);
+        if (at < 0) return e.name;
+        boolean twice = false, sameDay = false;
+        for (Entry o : entries.values()) {
+            if (o == e || !o.name.equals(e.name)) continue;
+            twice = true;
+            long other = chosenAt(o);
+            sameDay |= other >= 0 && day.apply(other).equals(day.apply(at));
+        }
+        return !twice ? e.name : e.name + ", " + (sameDay ? time : day).apply(at);
+    }
+
+    /** When an "around me" entry was chosen (ms), from its id; -1 for any other. */
+    private static long chosenAt(Entry e) {
+        if (!e.id.startsWith(AROUND)) return -1;
+        try { return Long.parseLong(e.id.substring(AROUND.length())) * 1000; } catch (NumberFormatException x) { return -1; }
+    }
 
     public boolean isEmpty() { return entries.isEmpty(); }
 

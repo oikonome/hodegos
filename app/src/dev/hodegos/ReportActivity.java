@@ -54,6 +54,8 @@ public class ReportActivity extends Activity {
     private TextView whatError, status;
     private LinearLayout fallback;
     private ScrollView scroll;
+    /** The typed texts as they last went to a mail app or the clipboard: Back does not ask about these. */
+    private String handedOver = "";
     /** The diagnostics as the user last saw them ("See what will be sent"): what is sent is that very text. */
     private String shown;
 
@@ -69,11 +71,10 @@ public class ReportActivity extends Activity {
         root.addView(Ui.body(this, "Tell us what went wrong. " + SEND_NOTE), Ui.block(this, 4));
 
         LinearLayout c1 = Ui.card(this);
-        c1.addView(Ui.label(this, "What happened?"));
+        c1.addView(labelFor(Ui.label(this, "What happened?"), ID_WHAT));
         what = Ui.input(this, "For example: the dash still shows the old clock.", 4);
         what.setId(ID_WHAT);
         what.setFilters(new InputFilter[]{new InputFilter.LengthFilter(4000)});
-        what.setContentDescription("What happened?");
         c1.addView(what, Ui.block(this, 6));
         whatError = Ui.text(this, Ui.T_SMALL, Ui.WARN, false);
         Ui.show(whatError, false);
@@ -81,11 +82,10 @@ public class ReportActivity extends Activity {
         root.addView(c1, Ui.block(this, 12));
 
         LinearLayout c2 = Ui.card(this);
-        c2.addView(Ui.label(this, "What did you expect? (optional)"));
+        c2.addView(labelFor(Ui.label(this, "What did you expect? (optional)"), ID_EXPECTED));
         expected = Ui.input(this, "What should have happened instead.", 2);
         expected.setId(ID_EXPECTED);
         expected.setFilters(new InputFilter[]{new InputFilter.LengthFilter(2000)});
-        expected.setContentDescription("What did you expect? Optional.");
         c2.addView(expected, Ui.block(this, 6));
         root.addView(c2, Ui.block(this, 12));
 
@@ -129,13 +129,18 @@ public class ReportActivity extends Activity {
         deleteOldAttachments();
     }
 
+    /** The label of a field. A description on the field itself would be read instead of what is typed in it. */
+    private static TextView labelFor(TextView label, int id) {
+        label.setLabelFor(id);
+        return label;
+    }
+
     private EditText field(LinearLayout into, String name, int id, String value, int max) {
-        into.addView(Ui.text(this, name, Ui.T_SMALL, Ui.DIM, true), Ui.block(this, 10));
+        into.addView(labelFor(Ui.text(this, name, Ui.T_SMALL, Ui.DIM, true), id), Ui.block(this, 10));
         EditText e = Ui.input(this, "", 1);
         e.setId(id);
         e.setText(value);
         e.setFilters(new InputFilter[]{new InputFilter.LengthFilter(max)});
-        e.setContentDescription(name + " of your scooter, optional");
         into.addView(e, Ui.block(this, 2));
         return e;
     }
@@ -156,6 +161,16 @@ public class ReportActivity extends Activity {
     protected void onStop() {
         shown = null;       // back from the mail app later: a new report gets new diagnostics
         super.onStop();
+    }
+
+    private String typed() { return text(what) + text(expected); }
+
+    @Override
+    public void onBackPressed() {
+        if (typed().isEmpty() || typed().equals(handedOver)) { super.onBackPressed(); return; }
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Discard the report?")
+                .setPositiveButton("Keep writing", null)
+                .setNegativeButton("Discard", (d, w) -> finish()).show();
     }
 
     private static String text(EditText e) { return e.getText() == null ? "" : e.getText().toString().trim(); }
@@ -222,7 +237,7 @@ public class ReportActivity extends Activity {
         d.fwdMissed = Config.flag(c, Config.FWD_MISSED);
         d.fwdSms = Config.flag(c, Config.FWD_SMS);
         d.fwdApps = Config.flag(c, Config.FWD_APPS);
-        try { d.fwdAppCount = Config.forwardedApps(c).size(); } catch (RuntimeException ignored) {}
+        try { d.fwdAppCount = Config.forwardedAppCount(c); } catch (RuntimeException ignored) {}
         d.parkOn = ParkedSpot.enabled(c);           // yes or no, and whether a spot is saved: never the spot
         d.parkSaved = d.parkOn && ParkedSpot.saved(c);
 
@@ -235,6 +250,7 @@ public class ReportActivity extends Activity {
             d.permNotifications = false;
         }
         d.permNotificationAccess = Config.notificationAccess(c);
+        d.batteryRestricted = Build.VERSION.SDK_INT < 28 ? null : (Boolean) Perms.backgroundRestricted(c);
         d.permLocation = WeatherFeed.hasLocationPermission(c);
         d.permPreciseLocation = ParkedSpot.hasFine(c);
 
@@ -399,6 +415,7 @@ public class ReportActivity extends Activity {
             // only apps that write e-mail (those that answer mailto:), not every app that can share a file
             send.setSelector(new Intent(Intent.ACTION_SENDTO, Uri.parse("mailto:")));
             startActivity(send);
+            handedOver = typed();
             say("Your email app has the report. Press send there.", Ui.OK);
             return;
         } catch (IOException | RuntimeException e) {       // no such app, or the file could not be written
@@ -410,6 +427,7 @@ public class ReportActivity extends Activity {
             String text = ReportBuilder.limited(body(withDiag ? ReportBuilder.DIAG_BELOW : ReportBuilder.DIAG_NONE), diag, ReportBuilder.MAILTO_MAX);
             Uri mailto = Uri.parse("mailto:" + Config.REPORT_EMAIL + "?subject=" + Uri.encode(subject) + "&body=" + Uri.encode(text.replace("\n", "\r\n")));
             startActivity(new Intent(Intent.ACTION_SENDTO, mailto));
+            handedOver = typed();
             say("Your email app has the report. Press send there.", Ui.OK);
             return;
         } catch (RuntimeException e) {
@@ -432,6 +450,7 @@ public class ReportActivity extends Activity {
         try {
             ClipboardManager cm = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
             cm.setPrimaryClip(ClipData.newPlainText("Hodegos report", all));
+            handedOver = typed();
             say("Copied. Paste it into an email to " + Config.REPORT_EMAIL + ". Nothing was sent.", Ui.OK);
         } catch (RuntimeException e) {
             say("Could not copy the report on this phone.", Ui.WARN);

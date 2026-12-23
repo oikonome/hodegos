@@ -36,6 +36,22 @@ public final class Designs {
 
     public static boolean isBuiltIn(ThemeSpec s) { return s.id.startsWith("builtin:"); }
 
+    /** The background without its photo: a built-in design's own, else the one kept for the user's design. */
+    public static String backgroundUnder(ThemeSpec s, String kept) {
+        if (!ThemeSpec.BG_PHOTO.equals(s.bgMode)) return s.bgMode;
+        return isBuiltIn(s) ? make(s.kind, s.style, s.accent).bgMode : kept;
+    }
+
+    /**
+     * Built-in speedometers carry the dash's own unit ({@link ThemeSpec#defaultUnit}); the user's designs keep what the
+     * editor set. True when s changed.
+     */
+    public static boolean adoptUnit(ThemeSpec s) {
+        if (s == null || !ThemeSpec.SPEEDOMETER.equals(s.kind) || !isBuiltIn(s) || s.unit.equals(ThemeSpec.defaultUnit)) return false;
+        s.unit = ThemeSpec.defaultUnit;
+        return true;
+    }
+
     /** The standard speed bar style; the other five are experimental. */
     public static final int BAR_STANDARD = 4;
 
@@ -145,5 +161,16 @@ public final class Designs {
         accent |= 0xFF000000;
         if (s.digitColor == s.accent) s.digitColor = accent;
         s.accent = accent;
+    }
+
+    /**
+     * May an imported design open "Dash screens"? That closes whatever the app shows above that screen, so not
+     * while a design is being edited or a photo chosen for one. tops = the class on top of each of the app's tasks
+     * (its own screens, or another app's, such as a file picker).
+     */
+    public static boolean importMayOpen(java.util.List<String> tops) {
+        for (String c : tops)
+            if (!c.startsWith("dev.hodegos.") || c.endsWith(".ThemeEditorActivity") || c.endsWith(".PhotoCropActivity")) return false;
+        return true;
     }
 }

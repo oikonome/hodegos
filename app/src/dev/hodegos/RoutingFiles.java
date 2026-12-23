@@ -29,8 +29,8 @@ import java.util.Set;
  * of the app's assets into files/routing, again whenever the app's version changes), and the directory of
  * routing tiles: the app's own external folder "osm" from Android 11 on, where no other app can look into it;
  * the app's private files/osm on Android 8 to 10, where any app with the storage permission could list the
- * external one (the names say where the user rides) or swap a file (tiles an earlier version put there are
- * moved in once, in the background). Lists and deletes tiles, reads the download catalogue, and keeps what the user chose to download.
+ * external one (the names say where the user rides) or swap a file. Tiles in the folder that is not used (put
+ * there by an earlier version, or before the phone was updated to Android 11) are moved over in the background. Lists and deletes tiles, reads the download catalogue, and keeps what the user chose to download.
  * A tile's street names, when it has any, are the file "&lt;tile&gt;.names" in the same directory (route/Names).
  *
  * Tile names say which region they cover: nothing here logs one.
@@ -66,10 +66,7 @@ final class RoutingFiles {
             if (ext != null) dir = ext;
         }
         if (!dir.isDirectory() && !dir.mkdirs()) Log.w(TAG, "map folder could not be made");
-        if (!moveLooked) {
-            if (Build.VERSION.SDK_INT < 30) moveIn(app, dir);
-            else { moveLooked = true; moveDone.countDown(); }
-        }
+        if (!moveLooked) moveIn(app, dir);
         return dir;
     }
 
@@ -80,7 +77,7 @@ final class RoutingFiles {
     private static final Set<String> arriving = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
     /**
-     * Wait for the one-time move of old tiles (Android 8 to 10, after an update), so a route is not computed
+     * Wait for the one-time move of old tiles (after an update of the app or of Android), so a route is not computed
      * with tiles "missing" that are a moment away. Returns at once when there is none. Worker threads only.
      */
     static void awaitMoveIn(Context c) {
@@ -98,6 +95,7 @@ final class RoutingFiles {
 
     /**
      * Android 8 to 10, once: tiles an earlier version kept in the external folder come into the private one.
+     * From Android 11 on: tiles from before the phone was updated come out of the private folder into the external one.
      * On a thread of its own (copying takes a while); a tile shows up on the screens when it has arrived.
      * Tried again at the next start of the app when the storage was away or a copy failed.
      */
@@ -109,8 +107,9 @@ final class RoutingFiles {
         final File old;
         final List<File> todo = new ArrayList<>();
         try {
-            if (Config.p(app).getBoolean(MOVED_IN, false)) { moveDone.countDown(); return; }
-            File base = app.getExternalFilesDir(null);
+            boolean in = Build.VERSION.SDK_INT < 30;
+            if (in && Config.p(app).getBoolean(MOVED_IN, false)) { moveDone.countDown(); return; }
+            File base = in ? app.getExternalFilesDir(null) : app.getFilesDir();
             if (base == null) { moveDone.countDown(); return; }       // storage not there now: next time
             old = new File(base, "osm");
             // listed here and now, so whoever asks next already knows which tiles are on their way
@@ -118,8 +117,10 @@ final class RoutingFiles {
             if (files != null) for (File f : files) {
                 todo.add(f);
                 String tile = tileOf(f);
-                if (tile != null) arriving.add(tile);
+                if (tile != null && f.getName().endsWith(Rd5.SUFFIX)) arriving.add(tile);
             }
+            // nothing left from before Android 11 (or the external folder is away, and the private one is in use)
+            if (!in && (todo.isEmpty() || old.equals(inner))) { arriving.clear(); moveDone.countDown(); return; }
         } catch (RuntimeException e) {
             arriving.clear();
             moveDone.countDown();
@@ -137,13 +138,13 @@ final class RoutingFiles {
                     File dest = new File(inner, n);
                     if (dest.exists() || MapDownloader.moveIfAbsent(f, dest) || copy(f, new File(inner, n + MOVING), dest)) { f.delete(); moved++; }
                     else all = false;
-                    arriving.remove(tile);
+                    if (n.endsWith(Rd5.SUFFIX)) arriving.remove(tile);
                 }
                 if (all) {
                     old.delete();
                     Config.p(app).edit().putBoolean(MOVED_IN, true).apply();
                 }
-                if (moved > 0) Log.i(TAG, "map files moved into the app's private storage: " + moved);
+                if (moved > 0) Log.i(TAG, "map files moved to the folder now in use: " + moved);
             } catch (RuntimeException e) {
                 Log.w(TAG, "moving map files: " + e.getClass().getSimpleName());
             } finally {
@@ -157,11 +158,10 @@ final class RoutingFiles {
         catch (RuntimeException | Error e) { arriving.clear(); moveDone.countDown(); }
     }
 
-    /** The tile a complete file in the old folder holds, or null for anything else. */
+    /** The tile a complete file in the old folder belongs to, or null for anything else. */
     private static String tileOf(File f) {
-        String n = f.getName();
-        String tile = n.endsWith(Rd5.SUFFIX) ? n.substring(0, n.length() - Rd5.SUFFIX.length()) : null;
-        return f.isFile() && tile != null && Rd5.southWest(tile) != null && f.length() > 0 ? tile : null;
+        String tile = Downloads.tileOfFile(f.getName());
+        return tile != null && f.isFile() && f.length() > 0 ? tile : null;
     }
 
     /** Copy through a temporary name, so a half-copied file is never taken for a tile. False (and nothing left behind) when it failed. */
@@ -247,7 +247,9 @@ final class RoutingFiles {
                 // that was just downloaded or put there by hand is used without a restart
                 n.names = new NamePacks(segmentDir(c));
                 Regions cat = regions(c);
-                if (cat != null) n.existingTiles = cat.tileNames();   // so a missing-neighbour check never names a tile that is open sea
+                if (cat != null) n.existingTiles = Downloads.minus(cat.tileNames(), new java.util.HashSet<>(PackSource.notShipped(c, cat)));
+                // so a missing-neighbour check never names a tile that is open sea, or one this version cannot
+                // deliver: the way round is then the route, not "download the map" for a map nobody can download
                 // the engine's budget for map data: a part of what Android gives one app
                 try {
                     android.app.ActivityManager am = (android.app.ActivityManager) c.getApplicationContext().getSystemService(Context.ACTIVITY_SERVICE);
@@ -330,6 +332,11 @@ final class RoutingFiles {
     /** The street-names file of a tile ("E5_N45.names", next to the tile), and its half-downloaded form. */
     static File namesFile(Context c, String tile) { return new File(segmentDir(c), Names.fileName(tile)); }
 
+    /** The folder of the main roads kept for wide maps (made again when missing), and a tile's file in it. */
+    static File overviewDir(Context c) { return new File(c.getApplicationContext().getCacheDir(), "overview"); }
+
+    private static File overviewFile(Context c, String tile) { return NamePacks.overviewFile(overviewDir(c), tile); }
+
     static File namesPartFile(Context c, String tile) { return new File(segmentDir(c), Downloads.namesPartName(tile)); }
 
     /** Half-downloaded street-names files nobody is working on (call when no download runs): deleted. */
@@ -348,6 +355,7 @@ final class RoutingFiles {
                 partFile(c, t).delete();
                 namesFile(c, t).delete();       // a tile's street names go with it
                 namesPartFile(c, t).delete();
+                overviewFile(c, t).delete();    // and what was made from them for the wide map (up to 11 MB)
                 MapDownloader.forgetTag(c, t);
             } catch (RuntimeException ignored) {}
         }

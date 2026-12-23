@@ -1,7 +1,10 @@
 package dev.hodegos;
 
 import android.Manifest;
+import android.content.BroadcastReceiver;
 import android.content.Context;
+import android.content.Intent;
+import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.location.Location;
 import android.location.LocationListener;
@@ -94,8 +97,8 @@ final class ParkedSpot {
 
     static final String ALWAYS = "Hodegos collects location data to save where you parked, even when the app is closed or not in use. "
             + "Hodegos stops while the scooter is parked and starts again by itself when you turn the key on. To save your next "
-            + "parking spot without opening Hodegos first, allow location \"all the time\". Location is used only at the moment "
-            + "you park, and the spot stays on this phone.";
+            + "parking spot without opening Hodegos first, allow location \"all the time\". For this, location is used only at the moment "
+            + "the key is turned off or the dash disconnects. The spot stays on this phone.";
 
     /** Android 12+ wants both asked for together and lets the user choose "approximate". */
     static String[] permissions() { return new String[]{Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION}; }
@@ -162,12 +165,18 @@ final class ParkedSpot {
     /**
      * The dash was switched off or its link dropped: save where the phone is. Returns at once (any thread, the
      * link's among them); the position is fetched on this class's own thread. Does nothing unless the feature
-     * is on and location is allowed. The log says that a spot was saved or why not, never where.
+     * is on. The log says that a spot was saved or why not, never where.
      */
     static void record(Context context, Runnable onSaved) {
         final Context c = context.getApplicationContext();
         try {
-            if (!enabled(c) || !hasPermission(c)) return;
+            if (!enabled(c)) return;
+            if (!hasPermission(c)) {        // "only this time" ran out, or taken away since: the old spot must not pass for this one
+                missed(c, Parking.MISSED_NOT_ALLOWED);
+                DashService.logLine("parked spot not saved: location is not allowed");
+                if (onSaved != null) onSaved.run();
+                return;
+            }
             worker.execute(() -> {
                 PowerManager.WakeLock wake = null;
                 try {
@@ -218,7 +227,7 @@ final class ParkedSpot {
         return out;
     }
 
-    private static long ageMs(Location l) {
+    static long ageMs(Location l) {
         if (l == null) return Long.MAX_VALUE;
         return Math.max(0, (android.os.SystemClock.elapsedRealtimeNanos() - l.getElapsedRealtimeNanos()) / 1_000_000);
     }
@@ -235,6 +244,18 @@ final class ParkedSpot {
         long ageShown = ageMs(shown);
         if (ageMs(fresh) > ageShown) return shown;          // another provider handing in an older position
         return Parking.takeNewFix(shown.hasAccuracy() ? shown.getAccuracy() : 0, ageShown, fresh.hasAccuracy() ? fresh.getAccuracy() : 0) ? fresh : shown;
+    }
+
+    /** The position a screen holds, null once it is over five minutes old (the screen was left open and the phone has moved on since). */
+    static Location usable(Location l) { return l != null && Parking.usable(ageMs(l)) ? l : null; }
+
+    /** Call run on the main thread whenever Location is switched on or off, until the receiver is unregistered: providers that were off get no listener. */
+    static BroadcastReceiver onLocationSwitched(Context c, Runnable run) {
+        BroadcastReceiver r = new BroadcastReceiver() {
+            @Override public void onReceive(Context x, Intent i) { run.run(); }
+        };
+        c.registerReceiver(r, new IntentFilter(LocationManager.PROVIDERS_CHANGED_ACTION));
+        return r;
     }
 
     /**
@@ -261,22 +282,47 @@ final class ParkedSpot {
     }
 
     /**
+     * Of the positions the phone already has, the one to hold against a poor new one (Parking.keepRadius); null when
+     * there is none. Not {@link #lastKnown}: there a cell tower's position from just now hides a GPS one 40 s old.
+     */
+    private static Location toKeep(Context c, LocationManager lm) {
+        Location best = null;
+        float bestM = Float.MAX_VALUE;
+        for (String prov : providers(c, lm)) {
+            try {
+                Location l = lm.getLastKnownLocation(prov);
+                if (l == null) continue;
+                float m = Parking.keepRadius(l.hasAccuracy() ? l.getAccuracy() : 0, ageMs(l));
+                if (m < bestM) { best = l; bestM = m; }
+            } catch (SecurityException | IllegalArgumentException ignored) {}    // this provider is not for us
+        }
+        return best;
+    }
+
+    /**
      * Where the phone is now, waiting at most timeoutMs: a position it already has if that is ten seconds old
      * at most and good, else the first good one of the new positions asked from every provider, else the best
-     * that came, else an older one (up to five minutes), marked rough. Null when the phone gives none (location
+     * that came (unless one it had is still the better one: Parking.keepLast), else an older one (up to five
+     * minutes), marked rough. Null when the phone gives none (location
      * off, not allowed in the background, no signal). Blocks: call it from a worker thread only.
      */
     static Fix locate(Context c, long timeoutMs) {
+        // With only approximate location allowed, Android blurs every position to a couple of kilometres: none is
+        // ever "good", so the first one is taken instead of waiting out the time limit for a better one.
+        return locate(c, timeoutMs, hasFine(c) ? Parking.GOOD_ACCURACY_M : Float.MAX_VALUE);
+    }
+
+    /** The same, content with the first new position that is accurate to goodM (Float.MAX_VALUE: any). */
+    static Fix locate(Context c, long timeoutMs, final float goodM) {
         if (!hasPermission(c)) return null;
         final LocationManager lm = (LocationManager) c.getSystemService(Context.LOCATION_SERVICE);
         if (lm == null) return null;
-        // With only approximate location allowed, Android blurs every position to a couple of kilometres: none is
-        // ever "good", so the first one is taken instead of waiting out the time limit for a better one.
-        final float goodM = hasFine(c) ? Parking.GOOD_ACCURACY_M : Float.MAX_VALUE;
         Location last = lastKnown(c, lm);
         if (last != null && (hasFine(c) ? Parking.freshEnough(ageMs(last), last.hasAccuracy() ? last.getAccuracy() : 0)
                 : ageMs(last) <= Parking.FRESH_FIX_MS)) return new Fix(last, false);
 
+        final Location keep = toKeep(c, lm);
+        final long keepAge = ageMs(keep);       // now, not after the wait: the scooter stands still by then
         final Location[] got = new Location[1];
         final CountDownLatch good = new CountDownLatch(1);
         final long askedAt = android.os.SystemClock.elapsedRealtimeNanos();
@@ -321,6 +367,9 @@ final class ParkedSpot {
         }
         Location fresh;
         synchronized (got) { fresh = got[0]; }
+        // (not where any position will do, or where Android blurs them all: goodM is Float.MAX_VALUE there)
+        if (fresh != null && keep != null && goodM < Float.MAX_VALUE && Parking.keepLast(keep.getAccuracy(), keepAge,
+                fresh.hasAccuracy() ? fresh.getAccuracy() : 0)) return new Fix(keep, Parking.rough(keepAge));
         if (fresh != null) return new Fix(fresh, false);
         // nothing new in time: the newest the phone has now (it may have got one meanwhile), as a rough stand-in
         Location old = better(last, lastKnown(c, lm));

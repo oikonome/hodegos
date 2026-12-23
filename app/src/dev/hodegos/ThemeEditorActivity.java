@@ -34,11 +34,15 @@ public class ThemeEditorActivity extends Activity {
 
     private ThemeSpec spec;
     private String original;
+    private String under;           // the background last used without a photo
     private ThemeRenderer renderer;
     private Ui.Round preview;
     private LinearLayout options;
     private TextView note;
     private boolean dirty, saving, alive;
+    private KeepPlace place;
+    /** How far each sideways row is scrolled ({@link Ui#sideways}). */
+    private final java.util.Map<String, Integer> rowsAt = new java.util.HashMap<>();
     private final android.os.Handler ui = new android.os.Handler(android.os.Looper.getMainLooper());
     /** Sliders ask for a new preview on every step of the finger: one is drawn 80 ms after the last step. */
     private final Runnable draw = this::drawNow;
@@ -50,6 +54,7 @@ public class ThemeEditorActivity extends Activity {
         String json = b != null ? b.getString(EXTRA_SPEC) : getIntent().getStringExtra(EXTRA_SPEC);
         try { spec = ThemeSpec.fromJson(json).normalize(); } catch (RuntimeException e) { finish(); return; }
         if (b != null) dirty = b.getBoolean("dirty");
+        under = b != null ? b.getString("under", ThemeSpec.BG_SOLID) : Faces.backgroundUnder(this, spec);
         if (Designs.isBuiltIn(spec)) {          // editing a built-in makes a design of your own
             spec.id = "";
             spec.name = Designs.derivedName(spec);
@@ -59,6 +64,7 @@ public class ThemeEditorActivity extends Activity {
         renderer = new ThemeRenderer(Faces.store(this));
 
         LinearLayout root = Ui.column(this);
+        place = new KeepPlace(root);
         root.setBackgroundColor(Ui.BG);
         root.addView(Ui.appBar(this, "Edit " + Faces.noun(spec.kind), true));
         preview = new Ui.Round(this);
@@ -75,6 +81,7 @@ public class ThemeEditorActivity extends Activity {
         note = Ui.text(this, Ui.T_SMALL, Ui.WARN, false);
         note.setPadding(Ui.dp(this, Ui.GRID), Ui.dp(this, 4), Ui.dp(this, Ui.GRID), 0);
         note.setVisibility(View.GONE);
+        note.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         root.addView(note);
         LinearLayout bar = Ui.row(this);
         bar.setPadding(Ui.dp(this, Ui.GRID), Ui.dp(this, 10), Ui.dp(this, Ui.GRID), Ui.dp(this, 12));
@@ -102,7 +109,7 @@ public class ThemeEditorActivity extends Activity {
     @Override
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
-        if (spec != null) { out.putString(EXTRA_SPEC, spec.toJson()); out.putBoolean("dirty", dirty); }
+        if (spec != null) { out.putString(EXTRA_SPEC, spec.toJson()); out.putBoolean("dirty", dirty); out.putString("under", under); }
     }
 
     @Override
@@ -129,12 +136,12 @@ public class ThemeEditorActivity extends Activity {
             if (spec.name.isEmpty()) spec.name = Designs.defaultName(spec.kind);
             spec.style = "";
             ThemeSpec saved = Faces.store(this).save(spec);
+            Faces.keepBackground(this, saved.id, under);
             setResult(RESULT_OK, new Intent().putExtra(EXTRA_SPEC, saved.toJson()).putExtra(EXTRA_SEND, send));
             finish();
         } catch (Exception e) {
             saving = false;
-            note.setText("Could not save: " + e.getMessage());
-            note.setVisibility(View.VISIBLE);
+            Ui.say(note, "Could not save: " + e.getMessage());
         }
     }
 
@@ -160,7 +167,7 @@ public class ThemeEditorActivity extends Activity {
     /** A change that alters which controls exist. */
     private void rebuild() {
         spec.normalize();
-        build();
+        place.keep(this::build);
         dirty = true;
     }
 
@@ -174,12 +181,13 @@ public class ThemeEditorActivity extends Activity {
     /** Horizontally scrolling row of choices; exactly one is selected. */
     private void choices(LinearLayout into, String caption, String[] labels, int selected, IntConsumer onPick) {
         if (caption != null) into.addView(Ui.text(this, caption, Ui.T_SMALL, Ui.DIM, false), Ui.block(this, 8));
-        HorizontalScrollView hs = new HorizontalScrollView(this);
-        hs.setHorizontalScrollBarEnabled(false);
+        HorizontalScrollView hs = Ui.sideways(this, rowsAt, caption != null ? caption : labels[0]);
         LinearLayout row = Ui.row(this);
         for (int i = 0; i < labels.length; i++) {
             final int idx = i;
-            row.addView(Ui.pill(this, labels[i], i == selected, v -> { if (idx != selected) onPick.accept(idx); }), Ui.wrap(this, i == 0 ? 0 : 8, 0));
+            TextView pill = Ui.pill(this, labels[i], i == selected, v -> { if (idx != selected) onPick.accept(idx); });
+            if (caption != null) Ui.choice(pill, caption + ": " + labels[i], i == selected);     // "3" alone says nothing
+            row.addView(pill, Ui.wrap(this, i == 0 ? 0 : 8, 0));
         }
         hs.addView(row);
         into.addView(hs, Ui.block(this, 6));
@@ -201,6 +209,7 @@ public class ThemeEditorActivity extends Activity {
         row.setClickable(true);
         row.setFocusable(true);
         row.setContentDescription(caption + " color, " + String.format(java.util.Locale.US, "#%06X", value & 0xFFFFFF) + ". Tap to change.");
+        row.setTag(caption + " color");
         row.setBackground(Ui.ripple(this, Ui.CARD, 12, 0));
         row.setOnClickListener(v -> ColorPicker.show(this, caption, value, c -> { onPick.accept(c); rebuild(); }));
         into.addView(row, Ui.block(this, 4));
@@ -215,7 +224,7 @@ public class ThemeEditorActivity extends Activity {
     /** Show switch plus, while shown, position and size sliders for one element. */
     private void element(LinearLayout into, String key, String label, String hint) {
         ThemeSpec.Elem e = spec.el(key);
-        into.addView(Ui.toggle(this, label, e.show, (v, on) -> { spec.el(key).show = on; rebuild(); }), Ui.block(this, 4));
+        into.addView(Ui.toggle(this, label, e.show, (v, on) -> { spec.switchElement(key, on); rebuild(); }), Ui.block(this, 4));
         if (!e.show) return;
         if (hint != null) into.addView(Ui.small(this, hint));
         final int lo = ThemeSpec.CENTER - ThemeSpec.MAX_RADIUS, hi = ThemeSpec.CENTER + ThemeSpec.MAX_RADIUS;
@@ -224,13 +233,13 @@ public class ThemeEditorActivity extends Activity {
             // The whole element stays on the round screen: its centre inside the radius normalize() uses and far
             // enough from the edge for its own width and height. A slider pushed past that is set back to the
             // nearest allowed value, so the number it shows is what is saved.
-            sx[0] = Ui.slider(this, "Left \u2194 right", lo, hi, e.x, v -> {
+            sx[0] = Ui.slider(this, "Left \u2194 right", label + ", left or right", lo, hi, e.x, v -> {
                 ThemeSpec.Elem el = spec.el(key);
                 el.x = spec.clampAxis(key, true, v);
                 if (el.x != v) Ui.setSlider(sx[0], lo, el.x);
                 redraw();
             });
-            sy[0] = Ui.slider(this, "Up \u2195 down", lo, hi, e.y, v -> {
+            sy[0] = Ui.slider(this, "Up \u2195 down", label + ", up or down", lo, hi, e.y, v -> {
                 ThemeSpec.Elem el = spec.el(key);
                 el.y = spec.clampAxis(key, false, v);
                 if (el.y != v) Ui.setSlider(sy[0], lo, el.y);
@@ -240,7 +249,7 @@ public class ThemeEditorActivity extends Activity {
             into.addView(sy[0]);
         }
         int[] r = ThemeSpec.sizeRange(key);
-        if (r[1] > r[0]) into.addView(Ui.slider(this, "Size", r[0], r[1], e.size, v -> {
+        if (r[1] > r[0]) into.addView(Ui.slider(this, "Size", label + ", size", r[0], r[1], e.size, v -> {
             ThemeSpec.Elem el = spec.el(key);
             el.size = v;
             if (sx[0] != null) {            // a larger element needs more room: it moves in from the edge
@@ -261,6 +270,7 @@ public class ThemeEditorActivity extends Activity {
         LinearLayout name = section("Name");
         EditText ed = new EditText(this);
         ed.setText(spec.name);
+        ed.setTag("Name");
         ed.setSingleLine(true);
         ed.setTextSize(TypedValue.COMPLEX_UNIT_SP, Ui.T_BODY);
         ed.setTextColor(Ui.TEXT);
@@ -282,6 +292,7 @@ public class ThemeEditorActivity extends Activity {
         choices(bg, null, modes, indexOf(ThemeSpec.BG_MODES, spec.bgMode), i -> {
             if (ThemeSpec.BG_PHOTO.equals(ThemeSpec.BG_MODES[i]) && spec.photo.isEmpty()) { PhotoCropActivity.pick(this, REQ_PICK); return; }
             spec.bgMode = ThemeSpec.BG_MODES[i];
+            under = Designs.backgroundUnder(spec, under);
             rebuild();
         });
         if (ThemeSpec.BG_PHOTO.equals(spec.bgMode)) {
@@ -294,13 +305,13 @@ public class ThemeEditorActivity extends Activity {
             color(bg, radial ? "Center" : "Top", spec.bg1, c -> spec.bg1 = c);
             color(bg, radial ? "Edge" : "Bottom", spec.bg2, c -> spec.bg2 = c);
         }
-        String[] decos = {"None", "Ring", "Ticks", "Dial", "Arcs"};
-        choices(bg, "Decoration", decos, indexOf(ThemeSpec.DECOS, spec.deco), i -> { spec.deco = ThemeSpec.DECOS[i]; rebuild(); });
+        String[] decos = spec.decos(), decoLabels = new String[decos.length];
+        for (int i = 0; i < decos.length; i++) decoLabels[i] = decos[i].substring(0, 1).toUpperCase(java.util.Locale.US) + decos[i].substring(1);
+        choices(bg, "Decoration", decoLabels, indexOf(decos, spec.decoShown()), i -> { spec.deco = decos[i]; rebuild(); });
 
         // ---- colors
         LinearLayout col = section("Colors");
-        HorizontalScrollView as = new HorizontalScrollView(this);
-        as.setHorizontalScrollBarEnabled(false);
+        HorizontalScrollView as = Ui.sideways(this, rowsAt, "accents");
         LinearLayout chips = Ui.row(this);
         for (int i = 0; i < Designs.ACCENTS.length; i++) {
             final int c = Designs.ACCENTS[i];

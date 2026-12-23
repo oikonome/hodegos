@@ -72,7 +72,10 @@ public final class MapDownloadService extends Service {
      */
     public void onTimeout(int startId, int fgsType) {
         Log.w(DashService.TAG, "map download: the system ended the foreground time");
-        MapDownloader.systemStop("Android ended today's download time. Tap Resume later.");
+        String why = "Android ended today's download time. Tap Resume later.";
+        // said here: this service is gone before the worker has stopped
+        if (MapDownloader.status(this).active()) stoppedNotice(why);
+        MapDownloader.systemStop(why);
         try {
             if (foreground) { stopForeground(STOP_FOREGROUND_REMOVE); foreground = false; }
         } catch (RuntimeException ignored) {}
@@ -84,20 +87,22 @@ public final class MapDownloadService extends Service {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
     }
 
+    /** It stopped while the user may be elsewhere: say why, once. */
+    private void stoppedNotice(String why) {
+        try {
+            getSystemService(NotificationManager.class).notify(NOTIFICATION_STOPPED, new Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_stat).setContentTitle("Map download stopped")
+                    .setContentText(why).setStyle(new Notification.BigTextStyle().bigText(why)).setContentIntent(open()).setAutoCancel(true).setOnlyAlertOnce(true).build());
+        } catch (RuntimeException e) {
+            Log.w(DashService.TAG, "map download notice: " + e.getClass().getSimpleName());
+        }
+    }
+
     /** Main thread. The notification follows the download; when it is over, so is the service. */
     private void update() {
         MapDownloader.Status s = MapDownloader.status(this);
         NotificationManager nm = getSystemService(NotificationManager.class);
         if (!s.active()) {
-            if (s.state == MapDownloader.STOPPED && !s.message.isEmpty()) {
-                // it stopped while the user may be elsewhere: say why, once
-                try {
-                    nm.notify(NOTIFICATION_STOPPED, new Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_stat).setContentTitle("Map download stopped")
-                            .setContentText(s.message).setStyle(new Notification.BigTextStyle().bigText(s.message)).setContentIntent(open()).setAutoCancel(true).setOnlyAlertOnce(true).build());
-                } catch (RuntimeException e) {
-                    Log.w(DashService.TAG, "map download notice: " + e.getClass().getSimpleName());
-                }
-            }
+            if (s.state == MapDownloader.STOPPED && !s.message.isEmpty()) stoppedNotice(s.message);
             if (foreground) { stopForeground(STOP_FOREGROUND_REMOVE); foreground = false; }
             stopSelf();
             return;

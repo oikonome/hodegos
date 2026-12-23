@@ -66,6 +66,8 @@ public final class ReportBuilder {
         public Boolean placeSearch;
 
         public Boolean permBluetooth, permNotifications, permNotificationAccess, permLocation, permPreciseLocation;
+        /** Battery use set to "Restricted": Android does not start the app at key on. */
+        public Boolean batteryRestricted;
 
         /** e.g. "connected", "waiting for the dash". */
         public String linkState = "?";
@@ -213,6 +215,7 @@ public final class ReportBuilder {
         kv(h, "Notification access", yesNo(d.permNotificationAccess));
         kv(h, "Location (approximate)", yesNo(d.permLocation));
         kv(h, "Location (precise)", yesNo(d.permPreciseLocation));
+        kv(h, "Battery use restricted", yesNo(d.batteryRestricted));
         h.append("\n== Connection\n");
         kv(h, "Now", free(d.linkState, 80, sec));
         kv(h, "Bluetooth", d.bluetoothOn == null ? "unknown" : d.bluetoothOn ? "on" : "off");

@@ -13,6 +13,7 @@ import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.os.Build;
 import android.widget.ArrayAdapter;
+import dev.hodegos.proto.PairNote;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
@@ -25,7 +26,7 @@ import java.util.Locale;
 final class Pairing {
     interface Host {
         void log(String msg);
-        /** Short progress text ("Pairing with ..."). UI thread. */
+        /** Short progress text ("Pairing with ..."), "" when what it said is over. UI thread. */
         void status(String msg);
     }
 
@@ -42,6 +43,8 @@ final class Pairing {
     private boolean bonding;
     /** Address of the device createBond was last called on: only its bond result counts. */
     private String bondAddress;
+    /** See {@link #unproven()}. */
+    private String unproven;
     /** "Turn Bluetooth on" was tapped for a scan: the scan starts when Bluetooth is on. */
     private boolean scanAfterEnable;
 
@@ -88,8 +91,13 @@ final class Pairing {
         try {
             a.startActivityForResult(new Intent(BluetoothAdapter.ACTION_REQUEST_ENABLE), REQ_ENABLE);
         } catch (RuntimeException e) {          // no such question on this phone, or the permission went away
-            try { a.startActivity(new Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)); } catch (RuntimeException ignored) {}
+            openBluetoothSettings(a);
         }
+    }
+
+    static void openBluetoothSettings(Activity a) {
+        try { a.startActivity(new Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS)); }
+        catch (RuntimeException e) { android.util.Log.w(DashService.TAG, "Bluetooth settings: " + e.getClass().getSimpleName()); }
     }
 
     /** Call from the activity's onActivityResult: Bluetooth was switched on for a scan, which starts now. */
@@ -144,10 +152,40 @@ final class Pairing {
         try { BluetoothAdapter a = adapter(act); if (a != null) a.cancelDiscovery(); } catch (SecurityException ignored) {}
     }
 
-    /** Use an already bonded device: remember it and connect. */
+    /** Name of the device last used when it does not look like a dash (null: it does, or it is the saved one). */
+    String unproven() { return unproven; }
+
+    /**
+     * Use an already bonded device: remember it and connect. One that does not look like a dash (headphones
+     * picked under "Show all") is remembered only once it has answered as one: {@link DashService#saveWhenConnected}.
+     */
     void use(BluetoothDevice d, long delayMs) {
-        Config.setLastDash(act, d.getAddress());
+        boolean dash = looksLikeDash(d) || d.getAddress().equals(Config.lastDash(act));
+        unproven = dash ? null : nameOf(d);
+        DashService.saveWhenConnected = dash ? null : d.getAddress();
+        if (dash) Config.setLastDash(act, d.getAddress());
         DashService.requestConnect(act, d.getAddress(), delayMs);
+    }
+
+    /** Said where the dash has lost its side of the pairing and Android kept the phone's. */
+    static final String FORGOT_PHONE = "The dash no longer knows this phone. Forget the dash in Bluetooth settings, then pair again.";
+
+    /**
+     * The user picked a device this phone is paired with: connect. When Android has said that the dash no longer knows
+     * this phone, that cannot work (nor can pairing it again, while the phone keeps its side): say what to do.
+     * Only the user removes a pairing.
+     */
+    void useBonded(BluetoothDevice d) {
+        Runnable go = () -> {
+            use(d, 0);
+            host.status(PairNote.connecting("Using " + nameOf(d)));
+        };
+        if (!DashService.dashForgotPhone(act, d.getAddress())) { go.run(); return; }
+        host.status("");
+        new AlertDialog.Builder(act).setTitle("Pair the dash again").setMessage(FORGOT_PHONE)
+                .setPositiveButton("Bluetooth settings", (x, y) -> openBluetoothSettings(act))
+                .setNeutralButton("Connect anyway", (x, y) -> go.run())
+                .setNegativeButton("Cancel", null).show();
     }
 
     /**
@@ -164,7 +202,7 @@ final class Pairing {
         BluetoothAdapter a = adapter(act);
         if (a == null || !a.isEnabled()) {
             host.log("Bluetooth is off");
-            host.status("Bluetooth is off.");
+            host.status(PairNote.BLUETOOTH_OFF);
             if (a == null) return;
             new AlertDialog.Builder(act).setTitle("Bluetooth is off")
                     .setPositiveButton("Turn Bluetooth on", (x, y) -> { scanAfterEnable = true; enableBluetooth(act); })
@@ -174,7 +212,7 @@ final class Pairing {
         if (Perms.scanNeedsLocation() && !Perms.locationOn(act)) {
             // Android 8 to 11: discovery runs but reports no device while Location is off
             host.log("scan: Location is off");
-            host.status("Location is off.");
+            host.status(PairNote.LOCATION_OFF);
             new AlertDialog.Builder(act).setTitle("Switch Location on")
                     .setMessage("Scanning for your dash needs Location on, only while pairing.")
                     .setPositiveButton("Open Location settings", (x, y) -> Perms.openLocationSettings(act))
@@ -203,7 +241,8 @@ final class Pairing {
             rows.notifyDataSetChanged();
         };
         AlertDialog dlg = new AlertDialog.Builder(act).setTitle("Scanning\u2026 keep the key on")
-                .setAdapter(rows, null).setNegativeButton("Cancel", (x, y) -> stopScan())
+                .setAdapter(rows, null).setNegativeButton("Cancel", (x, y) -> { stopScan(); host.status(""); })
+                .setOnCancelListener(x -> { stopScan(); host.status(""); })        // Back, or a tap beside the dialog
                 .setPositiveButton("Scan again", (x, y) -> { stopScan(); scanAndPair(); }).create();
         BroadcastReceiver rx = new BroadcastReceiver() {
             @Override public void onReceive(Context c, Intent i) {
@@ -226,13 +265,14 @@ final class Pairing {
                     int st = i.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, -1);
                     if (st == BluetoothDevice.BOND_BONDED) {
                         host.log("paired with the dash");
+                        DashService.knowsPhone(d.getAddress());
                         DashService.pairedName = d.getName();
                         Config.p(act).edit().putString(Config.PAIRED_NAME, d.getName()).apply();
                         // auto-connect stays off a little longer: until the connect below is queued in the service
                         bonding = false;
                         DashService.pairing(DashService.PAIRED_HOLD_MS);
                         stopScan();
-                        host.status("Paired with " + nameOf(d) + ". Connecting\u2026");
+                        host.status(PairNote.connecting("Paired with " + nameOf(d)));
                         use(d, 3000);       // give the dash a moment after bonding
                     } else if (st == BluetoothDevice.BOND_NONE && i.getIntExtra(BluetoothDevice.EXTRA_PREVIOUS_BOND_STATE, -1) == BluetoothDevice.BOND_BONDING) {
                         host.log("pairing failed or was refused");
@@ -254,7 +294,7 @@ final class Pairing {
             dlg.dismiss();
             if (d.getBondState() == BluetoothDevice.BOND_BONDED) {
                 stopScan();
-                use(d, 0);
+                useBonded(d);
                 return;
             }
             host.status("Pairing with " + d.getName() + "\u2026 (confirm the code on phone and dash)");
@@ -265,7 +305,7 @@ final class Pairing {
             DashService.pairing(DashService.PAIRING_HOLD_MS);
             boolean asked = d.createBond();
             host.log("pairing: createBond=" + asked);
-            if (!asked) { bonding = false; DashService.pairing(0); }
+            if (!asked) { bonding = false; DashService.pairing(0); host.status("Pairing failed. Try again."); }
         });
         dlg.show();
         boolean started = a.startDiscovery();

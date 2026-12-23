@@ -1,6 +1,8 @@
 package dev.hodegos;
 
 import android.app.Activity;
+import android.app.ActivityManager;
+import android.app.AlertDialog;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothDevice;
 import android.bluetooth.BluetoothManager;
@@ -86,6 +88,15 @@ final class NotifyAccess {
         return a == null || a.isFinishing() || a.isDestroyed() ? null : a;
     }
 
+    /** Said where this phone cannot give the access at all. */
+    static final String IMPOSSIBLE = "This phone does not allow notification access.";
+
+    /** Can this phone give the access? (Policy.notificationAccessPossible) */
+    static boolean possible(Context c) {
+        ActivityManager am = c.getSystemService(ActivityManager.class);
+        return dev.hodegos.proto.Policy.notificationAccessPossible(Build.VERSION.SDK_INT, am != null && am.isLowRamDevice());
+    }
+
     /** Ask for notification access: the system dialog where possible, else the settings page. Main thread. */
     static void request(Activity a) {
         if (Config.notificationAccess(a)) return;
@@ -98,6 +109,12 @@ final class NotifyAccess {
         if (now - lastRequestAt < DOUBLE_TAP_MS) return;
         lastRequestAt = now;
         end();
+        if (!possible(a)) {
+            new AlertDialog.Builder(a, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Not possible on this phone")
+                    .setMessage(IMPOSSIBLE + " Google Maps directions, calls and texts cannot show on the dash. Navigation with OpenStreetMap can.")
+                    .setPositiveButton("OK", null).show();
+            return;
+        }
         try {
             if (dialog(a)) return;
         } catch (RuntimeException e) {                  // whatever a phone maker's Android does here: the settings page still works

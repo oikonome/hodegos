@@ -19,6 +19,10 @@ import java.io.InputStream;
 final class DesignImport {
     private DesignImport() {}
 
+    /** How long the app that holds the file gets to hand it over, and what the user is told after that. */
+    static final long READ_TIMEOUT_MS = 15_000;
+    static final String TOO_SLOW = "The file could not be read. Save it to the phone first.";
+
     /** A checked design, not stored yet. */
     static final class Checked {
         ThemeSpec spec;
@@ -28,6 +32,7 @@ final class DesignImport {
 
     /** Read and check. Blocking: call off the UI thread. Throws IOException with words for the user. */
     static Checked read(Context c, Uri uri) throws IOException {
+        Config.p(c);        // the dash's unit is loaded: the design gets it
         try (InputStream in = c.getContentResolver().openInputStream(uri)) {
             if (in == null) throw new IOException("the file could not be opened");
             DesignArchive.Imported im = DesignArchive.read(in);
@@ -47,8 +52,9 @@ final class DesignImport {
             }
             if (out.spec.name.isEmpty()) out.spec.name = Designs.defaultName(out.spec.kind);
             return out;
-        } catch (SecurityException e) {
-            throw new IOException("the file could not be opened");
+        } catch (SecurityException | java.io.FileNotFoundException e) {     // its own words name a path
+            // an old file manager hands over a path, which only the system's own file picker may open
+            throw new IOException("the file could not be opened" + ("file".equals(uri.getScheme()) ? ". Use Import on the Dash screens page" : ""));
         } catch (OutOfMemoryError e) {
             throw new IOException("the photo in the design file is too large");
         } catch (RuntimeException e) {

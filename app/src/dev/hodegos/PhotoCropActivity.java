@@ -21,6 +21,7 @@ import android.view.View;
 import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.TextView;
+import dev.hodegos.theme.PhotoSize;
 import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 
@@ -45,7 +46,7 @@ public class PhotoCropActivity extends Activity {
         try { a.startActivityForResult(i, requestCode); }
         catch (RuntimeException e) {
             try { a.startActivityForResult(new Intent(Intent.ACTION_GET_CONTENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*"), requestCode); }
-            catch (RuntimeException ignored) {}
+            catch (RuntimeException none) { android.widget.Toast.makeText(a, "No app on this phone can pick a photo.", android.widget.Toast.LENGTH_LONG).show(); }
         }
     }
 
@@ -60,6 +61,7 @@ public class PhotoCropActivity extends Activity {
         root.addView(Ui.appBar(this, "Position your photo", true));
         note = Ui.body(this, "Drag to move, pinch to zoom. The circle is what the dash shows.");
         note.setPadding(Ui.dp(this, Ui.GRID), 0, Ui.dp(this, Ui.GRID), Ui.dp(this, 8));
+        note.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);        // it also says what went wrong
         root.addView(note);
         crop = new CropView(this);
         root.addView(crop, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1));
@@ -118,25 +120,19 @@ public class PhotoCropActivity extends Activity {
     }
 
     /**
-     * Decode a picture from a content Uri, upright, downsampled so its longer side is at most maxSide (a phone
+     * Decode a picture from a content Uri, upright, downsampled ({@link PhotoSize}: a phone
      * camera's 50 or 100 megapixels would not fit in memory at full size). Null on failure. When memory still
      * runs out, one more try at half the size.
      */
     static Bitmap load(Context c, Uri uri, int maxSide) {
         try {
-            return decode(c, uri, maxSide);
+            return decode(c, uri, maxSide, false);
         } catch (OutOfMemoryError e) {
-            try { return decode(c, uri, Math.max(480, maxSide / 2)); }
+            try { return decode(c, uri, Math.max(480, maxSide / 2), true); }
             catch (Exception | OutOfMemoryError e2) { return null; }
         } catch (Exception e) {
             return null;
         }
-    }
-
-    private static int sampleFor(int w, int h, int maxSide) {
-        int sample = 1;
-        while (Math.max(w, h) / sample > maxSide) sample *= 2;
-        return sample;
     }
 
     /**
@@ -145,12 +141,12 @@ public class PhotoCropActivity extends Activity {
      * Android 8 (API 26-27), or when ImageDecoder cannot read the file: BitmapFactory, which ignores the
      * orientation, followed by the EXIF matrix.
      */
-    private static Bitmap decode(Context c, Uri uri, int maxSide) throws Exception {
+    private static Bitmap decode(Context c, Uri uri, int maxSide, boolean small) throws Exception {
         if (Build.VERSION.SDK_INT >= 28) {
             try {
                 return android.graphics.ImageDecoder.decodeBitmap(android.graphics.ImageDecoder.createSource(c.getContentResolver(), uri), (dec, info, src) -> {
                     dec.setAllocator(android.graphics.ImageDecoder.ALLOCATOR_SOFTWARE);     // drawn through a software canvas later
-                    dec.setTargetSampleSize(sampleFor(info.getSize().getWidth(), info.getSize().getHeight(), maxSide));
+                    dec.setTargetSampleSize(PhotoSize.sample(info.getSize().getWidth(), info.getSize().getHeight(), maxSide, small));
                 });
             } catch (java.io.IOException | RuntimeException e) {
                 // fall through: the result above is gone, so the older path below is still the only rotation
@@ -161,7 +157,7 @@ public class PhotoCropActivity extends Activity {
         try (InputStream in = c.getContentResolver().openInputStream(uri)) { BitmapFactory.decodeStream(in, null, o); }
         if (o.outWidth <= 0 || o.outHeight <= 0) return null;
         BitmapFactory.Options d = new BitmapFactory.Options();
-        d.inSampleSize = sampleFor(o.outWidth, o.outHeight, maxSide);
+        d.inSampleSize = PhotoSize.sample(o.outWidth, o.outHeight, maxSide, small);
         Bitmap bmp;
         try (InputStream in = c.getContentResolver().openInputStream(uri)) { bmp = BitmapFactory.decodeStream(in, null, d); }
         if (bmp == null) return null;
@@ -230,6 +226,9 @@ public class PhotoCropActivity extends Activity {
 
         @Override
         protected void onSizeChanged(int w, int h, int ow, int oh) {
+            // a turned or unfolded screen: the same part of the picture stays in the circle, at the same zoom
+            boolean placed = bmp != null && radius > 0;
+            float zoom = scale / minScale, px = (cx - tx) / scale, py = (cy - ty) / scale;
             cx = w / 2f;
             cy = h / 2f;
             radius = Math.min(w, h) / 2f - Ui.dp(getContext(), 20);
@@ -237,6 +236,11 @@ public class PhotoCropActivity extends Activity {
             mask.addRect(0, 0, w, h, Path.Direction.CW);
             mask.addCircle(cx, cy, radius, Path.Direction.CCW);
             fit();
+            if (!placed || radius <= 0) return;
+            scale = minScale * zoom;
+            tx = cx - px * scale;
+            ty = cy - py * scale;
+            clampAndDraw();
         }
 
         private void fit() {

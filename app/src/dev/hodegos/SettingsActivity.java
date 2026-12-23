@@ -34,6 +34,8 @@ public class SettingsActivity extends Activity implements DashService.Listener {
     private Button accessBtn;
     private LinearLayout weatherCard, fwdCard, parkCard, accessChip;
     private LinearLayout osmBox;
+    private RadioGroup sourceBox;
+    private KeepPlace place;
     private boolean alive, accessShown;
     /** Android reports notification access a moment after its dialog closed: looked at twice a second for 10 s after coming back. */
     private long watchFrom;
@@ -51,11 +53,12 @@ public class SettingsActivity extends Activity implements DashService.Listener {
         super.onCreate(b);
         alive = true;
         LinearLayout root = Ui.screen(this, "Settings", true);
+        place = new KeepPlace((android.view.ViewGroup) root.getParent().getParent());
 
         LinearLayout nav = Ui.card(this);
         nav.addView(Ui.label(this, "Navigation"));
-        View source = sourceGroup(this, () -> { buildOsm(); accessLine(); });
-        nav.addView(source);
+        sourceBox = sourceGroup(this, () -> { buildOsm(); accessLine(); });
+        nav.addView(sourceBox);
         osmBox = Ui.column(this);
         nav.addView(osmBox);
         buildOsm();
@@ -104,17 +107,19 @@ public class SettingsActivity extends Activity implements DashService.Listener {
         about.addView(Ui.text(this, "Free software (GPL-3.0), no warranty. Works with KYMCO Noodoe dashes. Not affiliated with or endorsed by KYMCO.", Ui.T_SMALL, Ui.DIM, false));
         about.addView(Ui.secondary(this, "Privacy", v -> InfoActivity.open(this, InfoActivity.PRIVACY)), Ui.block(this, 10));
         about.addView(Ui.secondary(this, "License", v -> InfoActivity.open(this, InfoActivity.LICENSE)), Ui.block(this, 8));
-        about.addView(Ui.secondary(this, "Source code", v -> openSource()), Ui.block(this, 8));
+        about.addView(Ui.secondary(this, "Source code", v -> Ui.openWeb(this, Config.SOURCE_URL)), Ui.block(this, 8));
         // a store build shows no donation link. The web page and the build made from the source carry it.
         if (PackSource.get(this) == null) {
-            about.addView(Ui.secondary(this, "Donate", v -> openDonate()), Ui.block(this, 8));
+            about.addView(Ui.secondary(this, "Donate", v -> Ui.openWeb(this, Config.DONATE_URL)), Ui.block(this, 8));
             about.addView(Ui.small(this, "Hodegos is free. A donation is optional and opens in your browser."), Ui.block(this, 4));
         }
         root.addView(about, Ui.block(this, 12));
     }
 
     /** Under the source choice, while OpenStreetMap is chosen: the offline maps and what routes avoid. */
-    private void buildOsm() {
+    private void buildOsm() { place.keep(this::drawOsm); }
+
+    private void drawOsm() {
         osmBox.removeAllViews();
         if (!Config.SOURCE_OSM.equals(Config.navSource(this))) return;
         int files = Osm.installedFiles(this);
@@ -129,6 +134,7 @@ public class SettingsActivity extends Activity implements DashService.Listener {
     static void setSource(Activity a, boolean osm) {
         Config.p(a).edit().putString(Config.NAV_SOURCE, osm ? Config.SOURCE_OSM : Config.SOURCE_GOOGLE).apply();
         if (!osm) Osm.stop();
+        NotificationRouter.readMaps();
     }
 
     /** The notification-access chip and its one line of help. */
@@ -168,16 +174,6 @@ public class SettingsActivity extends Activity implements DashService.Listener {
                 .setOnDismissListener(d -> { if (!a.isFinishing() && !a.isDestroyed()) then.run(); }).show();
     }
 
-    private void openDonate() {
-        try { startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(Config.DONATE_URL))); }
-        catch (RuntimeException e) { DashService.logLine("no app to open the donation page"); }
-    }
-
-    private void openSource() {
-        try { startActivity(new Intent(Intent.ACTION_VIEW, android.net.Uri.parse(Config.SOURCE_URL))); }
-        catch (RuntimeException e) { DashService.logLine("no app to open the source code page"); }
-    }
-
     @Override
     protected void onResume() {
         super.onResume();
@@ -185,10 +181,11 @@ public class SettingsActivity extends Activity implements DashService.Listener {
         watchFrom = android.os.SystemClock.elapsedRealtime();
         ui.removeCallbacks(poll);
         ui.postDelayed(poll, dev.hodegos.proto.Policy.WIZARD_POLL_MS);
+        sourceBox.check(Config.SOURCE_OSM.equals(Config.navSource(this)) ? 2 : 1);     // "Run setup again" may have changed it
         buildOsm();                 // back from Offline maps: the size may have changed
         buildForwarding();          // back from Android's notification access dialog or screen
         buildPark();                // back from the app's permission page
-        if (weatherCard != null && WeatherFeed.enabled(this) && WeatherFeed.SRC_DEVICE.equals(WeatherFeed.source(this))) buildWeather();   // back from the app's permission page
+        buildWeather();             // back from the app's permission page, or from the setup
     }
 
     @Override
@@ -222,8 +219,9 @@ public class SettingsActivity extends Activity implements DashService.Listener {
 
     // ---------------------------------------------------------------- show on the dash
 
-    private void buildForwarding() {
-        if (fwdCard == null) return;
+    private void buildForwarding() { if (fwdCard != null) place.keep(this::drawForwarding); }
+
+    private void drawForwarding() {
         fwdCard.removeAllViews();
         fwdCard.addView(Ui.label(this, "Show on the dash"));
         fwdCard.addView(fwdToggle("Missed calls", Config.FWD_MISSED));
@@ -233,7 +231,7 @@ public class SettingsActivity extends Activity implements DashService.Listener {
         fwdCard.addView(fwdToggle("Text messages", Config.FWD_SMS));
         fwdCard.addView(fwdToggle("App notifications", Config.FWD_APPS));
         if (Config.flag(this, Config.FWD_APPS)) {
-            int n = Config.forwardedApps(this).size();
+            int n = Config.forwardedAppCount(this);
             fwdCard.addView(Ui.secondary(this, n == 0 ? "Choose apps (none chosen)" : "Choose apps (" + n + " chosen)", v -> chooseApps()), Ui.block(this, 6));
             fwdCard.addView(Ui.small(this, "Only ticked apps reach the dash."));
         }
@@ -271,6 +269,18 @@ public class SettingsActivity extends Activity implements DashService.Listener {
                     CharSequence l = ri.activityInfo.applicationInfo != null ? pm.getApplicationLabel(ri.activityInfo.applicationInfo) : ri.loadLabel(pm);
                     names.put(pkg, l == null || l.toString().trim().isEmpty() ? pkg : l.toString().trim());
                 }
+                // apps that only the work profile has; a tick counts for the app in every profile
+                for (android.os.UserHandle user : NotificationRouter.otherProfiles(this)) {
+                    try {
+                        for (android.content.pm.LauncherActivityInfo i : getSystemService(android.content.pm.LauncherApps.class).getActivityList(null, user)) {
+                            String pkg = i.getApplicationInfo().packageName;
+                            if (pkg.equals(getPackageName()) || pkg.equals(sms) || names.containsKey(pkg)) continue;
+                            names.put(pkg, pm.getApplicationLabel(i.getApplicationInfo()) + " (work)");
+                        }
+                    } catch (RuntimeException e) {      // that profile is paused or locked
+                        DashService.logLine("could not list the work profile's apps: " + e.getClass().getSimpleName());
+                    }
+                }
                 for (String pkg : chosen) {
                     if (names.containsKey(pkg) || pkg.equals(sms)) continue;
                     try { names.put(pkg, String.valueOf(pm.getApplicationLabel(pm.getApplicationInfo(pkg, 0)))); }
@@ -307,6 +317,10 @@ public class SettingsActivity extends Activity implements DashService.Listener {
     /** "Remember where I parked": the switch, what it does with the location, and the permission it needs. */
     private void buildPark() {
         if (parkCard == null) return;
+        place.keep(this::drawPark);
+    }
+
+    private void drawPark() {
         parkCard.removeAllViews();
         parkCard.addView(Ui.label(this, "Find my scooter"));
         boolean on = ParkedSpot.enabled(this);
@@ -325,7 +339,7 @@ public class SettingsActivity extends Activity implements DashService.Listener {
                     v -> Perms.requestOrOpen(this, REQ_PARK, ParkedSpot.permissions())), Ui.block(this, 6));
         } else if (!ParkedSpot.hasFine(this)) {
             boolean blocked = Perms.anyBlocked(this, ParkedSpot.permissions());
-            parkCard.addView(Ui.text(this, ParkedSpot.approxNote(this), Ui.T_SMALL, Ui.WARN, false), Ui.block(this, 8));
+            parkCard.addView(Ui.text(this, ParkedSpot.approxNote(this) + (blocked ? " " + Perms.blockedLocationText(this) : ""), Ui.T_SMALL, Ui.WARN, false), Ui.block(this, 8));
             parkCard.addView(Ui.secondary(this, blocked ? "Open the phone's settings" : "Allow precise location",
                     v -> Perms.requestOrOpen(this, REQ_PARK, ParkedSpot.permissions())), Ui.block(this, 6));
         }
@@ -342,11 +356,13 @@ public class SettingsActivity extends Activity implements DashService.Listener {
 
     private void showWeatherState() {
         String st = WeatherFeed.status(this);
-        weatherState.setText(st);
+        Ui.setText(weatherState, st);
         weatherState.setTextColor(Config.p(this).getString(WeatherFeed.LAST_ERROR, "").isEmpty() ? Ui.DIM : Ui.WARN);
     }
 
-    private void buildWeather() {
+    private void buildWeather() { place.keep(this::drawWeather); }
+
+    private void drawWeather() {
         weatherCard.removeAllViews();
         weatherState = null;
         boolean on = WeatherFeed.enabled(this);
@@ -391,6 +407,7 @@ public class SettingsActivity extends Activity implements DashService.Listener {
         }), Ui.block(this, 4));
         weatherCard.addView(Ui.small(this, "Leave off unless the dash shows wrong temperatures."));
         weatherState = Ui.text(this, Ui.T_SMALL, Ui.DIM, false);
+        weatherState.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);     // the answer to "Update now"
         weatherCard.addView(weatherState, Ui.block(this, 12));
         showWeatherState();
         weatherCard.addView(Ui.secondary(this, "Update now", v -> {
@@ -429,6 +446,7 @@ public class SettingsActivity extends Activity implements DashService.Listener {
         box.setPadding(Ui.dp(a, 20), Ui.dp(a, 8), Ui.dp(a, 20), 0);
         box.addView(ed);
         TextView msg = Ui.text(a, "The name is sent to the weather service.", Ui.T_SMALL, Ui.DIM, false);
+        msg.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         box.addView(msg);
         AlertDialog d = new AlertDialog.Builder(a, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Choose a city").setView(box)
                 .setPositiveButton("Search", null).setNegativeButton("Cancel", null).create();
@@ -442,7 +460,9 @@ public class SettingsActivity extends Activity implements DashService.Listener {
             new Thread(() -> {
                 List<Weather.Place> found = null;
                 String err = null;
-                try { found = WeatherFeed.search(q); } catch (Exception e) { err = "The search needs internet."; }
+                try { found = WeatherFeed.search(q); }
+                catch (Weather.Busy e) { err = "The search is busy. Try again in a few minutes."; }
+                catch (Exception e) { err = "The search needs internet."; }
                 final List<Weather.Place> places = found;
                 final String error = err;
                 a.runOnUiThread(() -> {
@@ -480,6 +500,9 @@ public class SettingsActivity extends Activity implements DashService.Listener {
         g.addView(radio(a, "OpenStreetMap (offline)", 2));
         g.check(Config.SOURCE_OSM.equals(Config.navSource(a)) ? 2 : 1);
         g.setOnCheckedChangeListener((grp, id) -> {
+            // check() from code first reports the button it has just switched off
+            RadioButton b = grp.findViewById(id);
+            if (b == null || !b.isChecked()) return;
             boolean osm = id == 2;
             if (osm == Config.SOURCE_OSM.equals(Config.navSource(a))) return;       // put back by "Cancel" below
             if (osm || !Osm.active()) {
@@ -493,7 +516,7 @@ public class SettingsActivity extends Activity implements DashService.Listener {
                     .setPositiveButton("Stop and switch", (d, w) -> stop[0] = true)
                     .setNegativeButton("Cancel", null)
                     .setOnDismissListener(d -> {
-                        if (stop[0]) { setSource(a, false); if (changed != null) changed.run(); }
+                        if (stop[0]) { setSource(a, false); g.check(1); if (changed != null) changed.run(); }
                         else g.check(2);
                     }).show();
         });
@@ -503,6 +526,9 @@ public class SettingsActivity extends Activity implements DashService.Listener {
     static RadioButton radio(Activity a, String label, int id) {
         RadioButton r = new RadioButton(a);
         r.setId(id);
+        // Two groups on one screen use the same ids. Android would keep one state for both and, when it builds the
+        // screen again (night mode, font size), give it to the wrong one: the source would follow the weather's choice.
+        r.setSaveEnabled(false);
         r.setText(label);
         r.setTextSize(TypedValue.COMPLEX_UNIT_SP, Ui.T_BODY);
         r.setTextColor(Ui.TEXT);

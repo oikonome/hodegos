@@ -260,6 +260,34 @@ final class NamesTests {
         Names.Hit h2 = packs.lookup(la, 20 - 300 / mPerLon, 90, Names.ANY);
         check(h1 != null && h1.name.equals("Renamed Road") && h2 != null && h2.name.equals("Renamed Again Road"),
                 "names: a pack put into the folder while the app runs is used after the next refresh, and so is one that replaced it");
+        // the map on the screen asks for roads, not for names: it finds a map that arrived without anybody calling refresh()
+        NamePacks drawn = new NamePacks(dir);
+        File absent = new File(dir, "E25_N10.names");
+        Names.RoadSink none = (pack, kind, nameId, refId, lonLat, points) -> {};
+        int before = drawn.roads(la - 0.01, 27, la + 0.01, 27.02, Names.SERVICE, 1000, none);
+        boolean noWide = drawn.overview("E25_N10", null) == null;
+        String listed = drawn.listing();
+        NamesWriter came = new NamesWriter(25, 10);
+        came.road("New Map Road", "", Names.PRIMARY, false, "", "", la, 27, la, 27.02);
+        write(dir, "E25_N10", came);
+        int after = drawn.roads(la - 0.01, 27, la + 0.01, 27.02, Names.SERVICE, 1000, none);
+        boolean wide = drawn.overview("E25_N10", null) != null;
+        String withIt = drawn.listing();
+        absent.setLastModified(absent.lastModified() + 5000);
+        String renewed = drawn.listing();
+        absent.delete();
+        check(!listed.equals(withIt) && !withIt.equals(renewed) && drawn.listing().equals(listed) && new NamePacks(new File(dir, "nowhere")).listing().isEmpty(),
+                "names: a map that came, was renewed or went is noticed, so pictures that cross its border are drawn again");
+        int gone = drawn.roads(la - 0.01, 27, la + 0.01, 27.02, Names.SERVICE, 1000, none);
+        check(before == 0 && noWide && after > 0 && wide && gone == 0, "names: a map downloaded or deleted while a map screen is open shows on it (" + before + ", then " + after + ", then " + gone + " cells)");
+        // an island or the far north: streets, but no main road for the wide map
+        NamesWriter small = new NamesWriter(25, 10);
+        small.road("Only Road", "", Names.STREET, false, "", "", la, 27, la, 27.02);
+        write(dir, "E25_N10", small);
+        check(drawn.overview("E25_N10", null) == null && drawn.has("E25_N10") && !drawn.has("E30_N10"),
+                "names: a map without main roads has nothing for the wide map, but is known to be there (no \"No offline map here\")");
+        absent.delete();
+        drawn.close();
         // more tiles than are kept open
         boolean many = true;
         for (int i = 0; i < 10; i++) {
@@ -354,6 +382,41 @@ final class NamesTests {
 
     private static String roadAtMeters(Route r, double m) { return r.roadAt(r.segmentAt(m)); }
 
+    /** The types left of three instructions on a road from west to east, "gap" metres apart, the road having the second name from the first instruction on. */
+    private static String bent(File dir, int kind, String before, String after, double gap, int... types) throws IOException {
+        NamesWriter w = new NamesWriter(20, 10);
+        if (before != null) w.road(before, "", kind, false, "", "", ll(0, 0, 400, 0));
+        if (after != null) w.road(after, "", kind, false, "", "", ll(400, 0, 900, 0));
+        w.road("Far Road", "", kind, false, "", "", ll(900, 0, 1200, 0));
+        File f = new File(dir, "bend.bin");
+        Files.write(f.toPath(), w.bytes());
+        Names n = Names.open(f, "E20_N10");
+        List<Maneuver> ms = new ArrayList<>();
+        double[] at = {0, 200, 400, 400 + gap, 400 + 2 * gap, 900, 1200}, la = new double[at.length], lo = new double[at.length];
+        byte[] kinds = new byte[at.length];
+        for (int i = 0; i < at.length; i++) { la[i] = lat(0); lo[i] = lon(at[i]); kinds[i] = (byte) kind; }
+        for (int i = 0; i < types.length; i++) if (types[i] != 0) ms.add(new Maneuver(2 + i, types[i]));
+        StringBuilder s = new StringBuilder();
+        for (Maneuver m : RouteNamer.name(new Route(la, lo, null, ms).withKinds(kinds), n).maneuvers) s.append(m.type).append(' ');
+        n.close();
+        f.delete();
+        return s.toString().trim();
+    }
+
+    /** Bends inside a wide junction are no instructions of their own; a fork, another road or a road without a name is. */
+    private static void bends(File dir) throws IOException {
+        int st = Names.SECONDARY, sr = Maneuver.SLIGHT_RIGHT, go = Maneuver.STRAIGHT, l = Maneuver.LEFT, end = Maneuver.ARRIVE;
+        String mill = "Mill Road";
+        check(bent(dir, st, mill, mill, 20, sr, l).equals(l + " " + end) && bent(dir, st, mill, mill, 14, sr, go, l).equals(l + " " + end)
+                        && bent(dir, st, mill, mill, 20, l, sr).equals(l + " " + end) && bent(dir, st, mill, mill, 12, l, sr, go).equals(l + " " + end),
+                "naming: a bend on the same road up to 30 m before a turn, or up to 25 m after one, is no instruction: the turn is shown from afar");
+        check(bent(dir, st, mill, "Quarry Avenue", 20, sr, l).equals(sr + " " + l + " " + end) && bent(dir, st, null, null, 20, sr, l).equals(sr + " " + l + " " + end)
+                        && bent(dir, st, mill, mill, 40, sr, l).equals(sr + " " + l + " " + end) && bent(dir, st, mill, mill, 28, l, sr).equals(l + " " + sr + " " + end)
+                        && bent(dir, Names.TRUNK, mill, mill, 20, sr, l).equals(sr + " " + l + " " + end) && bent(dir, Names.LINK, mill, mill, 20, l, sr).equals(l + " " + sr + " " + end)
+                        && bent(dir, st, mill, mill, 20, sr, Maneuver.ROUNDABOUT).equals(sr + " " + Maneuver.ROUNDABOUT + " " + end),
+                "naming: a bend onto another road, on a road without a name, further from the turn, on a trunk road or a slip road, or before a roundabout is still said");
+    }
+
     private static void naming(File dir) throws IOException {
         NamesWriter w = new NamesWriter(20, 10);
         // the road ridden first: named, with a 24 m bridge of another name in it, then renamed at 400 m
@@ -389,6 +452,7 @@ final class NamesTests {
         check(keep.type == Maneuver.KEEP_LEFT && "R 100 / R 200".equals(keep.roadAfter) && arrive.type == Maneuver.ARRIVE && "R 100 / R 200".equals(arrive.roadBefore) && arrive.roadAfter == null
                         && "R 100 / R 200".equals(roadAtMeters(r, 1700)),
                 "naming: a road without a name shows its number, the first two of several: \"" + keep.roadAfter + "\"");
+        bends(dir);
         // a few metres of slip road in a street that goes on do not rename the street turned onto
         NamesWriter wSlip = new NamesWriter(20, 10);
         wSlip.road("Birch Road", "", Names.STREET, false, "", "", ll(0, 0, 300, 0));
@@ -403,6 +467,17 @@ final class NamesTests {
                 "naming: 30 m of slip road in the street turned onto do not rename it (\"" + (rSlip == null ? null : rSlip.maneuvers.get(0).roadAfter) + "\")");
         if (nSlip != null) nSlip.close();
         slip.delete();
+        // a ramp without a sign or a name, beside the motorway it leaves: that road is not where it leads
+        NamesWriter wRamp = new NamesWriter(20, 10);
+        wRamp.road("Valley Parkway", "", Names.MOTORWAY, true, "", "", ll(0, 0, 2000, 0));
+        File ramp = new File(dir, "ramp.bin");
+        Files.write(ramp.toPath(), wRamp.bytes());
+        Names nRamp = Names.open(ramp, "E20_N10");
+        Maneuver bare = nRamp == null ? null : RouteNamer.name(route(new int[] {0, Maneuver.EXIT_RIGHT}, 0, 0, 500, 0, 900, -15, 1200, -200), nRamp).maneuvers.get(0);
+        check(bare != null && bare.type == Maneuver.EXIT_RIGHT && "Valley Parkway".equals(bare.roadBefore) && bare.roadAfter == null,
+                "naming: an exit onto a ramp the names do not know is just \"Take the exit\", not the road being left");
+        if (nRamp != null) nRamp.close();
+        ramp.delete();
 
         // what the dash and the phone get
         TimeZone utc = TimeZone.getTimeZone("UTC");

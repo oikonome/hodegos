@@ -2,6 +2,7 @@ package dev.hodegos;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
@@ -36,13 +37,16 @@ import dev.hodegos.route.BRouterRouter;
 import dev.hodegos.route.GeoUri;
 import dev.hodegos.route.NavSession;
 import dev.hodegos.route.Places;
+import dev.hodegos.route.Preview;
 import dev.hodegos.route.Regions;
 import dev.hodegos.route.Route;
 import dev.hodegos.route.RouteException;
 import dev.hodegos.route.RouteOptions;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 
 /**
  * Navigate (OpenStreetMap, offline): choose a destination, look at the route, start, and follow it.
@@ -85,27 +89,40 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         String error = "";
         List<String> missing = new ArrayList<>();
         boolean busy, near, noData;
+        /** The maps on the phone when the route was last tried. */
+        Set<String> maps = new HashSet<>();
+        /** The position the route (or "already there", or the error) was made from, and when that was taken (elapsed-time clock). */
+        double fromLat, fromLon;
+        long fromAt;
         /** Handed over by another app: the coordinates are shown under the label. The parked scooter: not kept as recent. */
         final boolean external, parked;
+        /** What "Save as favorite" came to, under its button; saveFailed = in the warning color. */
+        String saveNote = "";
+        boolean saveFailed;
         Plan(double lat, double lon, String name, boolean external, boolean parked) {
             this.lat = lat; this.lon = lon; this.name = name; this.external = external; this.parked = parked;
         }
+        void madeFrom(double lat, double lon, long at) { fromLat = lat; fromLon = lon; fromAt = at; }
     }
     private static Plan plan;
+    /** Tells a screen rebuilt after Android ended the app from one rebuilt while {@link #plan} lives on. */
+    private static final String PROCESS = java.util.UUID.randomUUID().toString();
     private static volatile int previewGen;
     private static NavigateActivity current;
 
     private final OsmNavSource source = OsmNavSource.get();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private LinearLayout root;
+    private KeepPlace place;
     private FrameLayout mapFrame;
     private MapView map;
     private TileStore tiles;
     private TextView recenter;
-    private boolean alive, started, listening, updateQueued, startTapped;
+    private boolean alive, started, listening, updateQueued, startTapped, noMapsShown;
     private String shownMode = "", note = "";
     private Location here;
     private LocationManager lm;
+    private BroadcastReceiver locationSwitched;
     private Places places;
 
     // views of the current state (null when the state has none)
@@ -125,7 +142,7 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         @Override public void onLocationChanged(Location l) {
             if (!alive || l == null) return;
             here = ParkedSpot.live(here, l);
-            preview(false);         // does nothing unless a plan is still waiting for a position
+            preview(false);         // does nothing unless a plan waits for a position or was made from an old one
             update();
         }
         @Override public void onStatusChanged(String p, int s, Bundle b) {}
@@ -135,6 +152,7 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
     private final Runnable tick = new Runnable() {
         @Override public void run() {
             if (!started) return;
+            mapsCame();
             update();
             ui.postDelayed(this, TICK_MS);
         }
@@ -170,6 +188,7 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         alive = true;
         current = this;
         root = Ui.screen(this, "Navigate", true);
+        place = new KeepPlace((ViewGroup) root.getParent().getParent());
         lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
         places = loadPlaces(this);
         tiles = new TileStore(this, () -> { MapView m = map; if (m != null) m.postInvalidate(); });
@@ -183,17 +202,42 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         mapFrame.setClipToOutline(true);
         mapFrame.addView(map, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         // the label keeps its size inside a touch area 48dp high
-        View credit = Ui.mapCredit(this, v -> {
-            try { startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(Tiles.COPYRIGHT_URL))); } catch (RuntimeException ignored) {}
-        });
+        FrameLayout credit = Ui.mapCredit(this, v -> Ui.openWeb(this, Tiles.COPYRIGHT_URL));
+        map.setCredit(credit);
         mapFrame.addView(credit, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.END));
         recenter = Ui.action(this, "Recenter", v -> { map.fit(); Ui.show(recenter, false); });
         FrameLayout.LayoutParams rp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.END);
         rp.setMargins(0, Ui.dp(this, 8), Ui.dp(this, 8), 0);
         mapFrame.addView(recenter, rp);
         Ui.show(recenter, false);
-        if (b == null) incoming(getIntent());       // a rebuilt screen does not read its first intent again
+        // a rebuilt screen does not read its first intent again, and one from the Recents list does not resume again (Osm.activityResumed)
+        Intent first = getIntent();
+        if (first != null && (b != null || (first.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0)) first.setAction(null);
+        if (b == null) incoming(first); else restore(b);
         render();
+    }
+
+    /** Android may end the app while another one is in front: the destination being planned and the search words come back. */
+    @Override
+    protected void onSaveInstanceState(Bundle b) {
+        super.onSaveInstanceState(b);
+        b.putString("process", PROCESS);
+        b.putString("search", search != null ? search.getText().toString() : searchPreset);
+        Plan p = plan;
+        if (p == null || source.active()) return;
+        b.putDouble(EXTRA_LAT, p.lat);
+        b.putDouble(EXTRA_LON, p.lon);
+        b.putString(EXTRA_NAME, p.name);
+        b.putBoolean(EXTRA_EXTERNAL, p.external);
+        b.putBoolean(EXTRA_PARKED, p.parked);
+    }
+
+    private void restore(Bundle b) {
+        searchPreset = b.getString("search", "");
+        // in the same process the plan is still there, or was dropped since
+        if (PROCESS.equals(b.getString("process")) || plan != null || source.active() || source.paused()) return;
+        double lat = b.getDouble(EXTRA_LAT, Double.NaN), lon = b.getDouble(EXTRA_LON, Double.NaN);
+        if (Geo.valid(lat, lon)) plan = new Plan(lat, lon, b.getString(EXTRA_NAME, ""), b.getBoolean(EXTRA_EXTERNAL), b.getBoolean(EXTRA_PARKED));
     }
 
     @Override
@@ -214,6 +258,7 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         DashService.addListener(this);
         DashService.appInForeground(this);
         listen();
+        locationSwitched = ParkedSpot.onLocationSwitched(this, () -> { unlisten(); listen(); update(); });
         ui.removeCallbacks(tick);
         ui.postDelayed(tick, TICK_MS);
         render();
@@ -234,6 +279,7 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         started = false;
         ui.removeCallbacks(tick);
         unlisten();
+        if (locationSwitched != null) { unregisterReceiver(locationSwitched); locationSwitched = null; }
         source.removeListener(this);
         DashService.removeListener(this);
         super.onStop();
@@ -315,26 +361,38 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         if (!query.isEmpty()) {
             // words, no coordinates ("geo:0,0?q=an address", shared text): into the search box; the user presses search
             searchPreset = query;
+            search = null;              // in place of what is typed there
             found = new ArrayList<>();
             searchMessage = "Press search.";
             note = "";
             if (!source.active()) dropPlan();
+            // the page of a running navigation has no search box: without a question the words would seem lost
+            else if (!Geocoder.isPresent()) ask("This phone has no place search.", query, null, null);     // nothing to stop it for
+            else ask("Stop navigation to search?", query, "Stop", () -> { source.stop(); source.clearEnded(); render(); });
             return;
         }
-        if (!Geo.valid(lat, lon)) { note = "No place in what was shared."; return; }
+        if (!Geo.valid(lat, lon)) {
+            if (source.active()) ask("No place in what was shared.", null, null, null);
+            else note = "No place in what was shared.";
+            return;
+        }
         final double toLat = lat, toLon = lon;
         final String toName = external ? Places.externalLabel(name) : Places.cleanName(name);
         final boolean ext = external, park = parked;
         if (!source.active()) { setPlan(toLat, toLon, toName, ext, park); return; }
-        // one question at a time: a second hand-over replaces the first one's dialog
-        if (replaceDialog != null) { try { replaceDialog.dismiss(); } catch (RuntimeException ignored) {} }
         // a label from another app says nothing about where it leads: the coordinates and where it came from go with it
         String what = title(toName, toLat, toLon);
         if (ext) what += (toName.isEmpty() ? "" : "\n" + Places.coordinates(toLat, toLon)) + "\nFrom another app";
-        replaceDialog = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Replace the current navigation?")
-                .setMessage(what)
-                .setPositiveButton("Replace", (d, w) -> { source.stop(); setPlan(toLat, toLon, toName, ext, park); })
-                .setNegativeButton("Keep", null).setOnDismissListener(d -> { if (replaceDialog == d) replaceDialog = null; }).show();
+        ask("Replace the current navigation?", what, "Replace", () -> { source.stop(); setPlan(toLat, toLon, toName, ext, park); });
+    }
+
+    /** A question about what was handed over during a navigation; without a yes, only a message. One at a time: a second hand-over replaces the first one's dialog. */
+    private void ask(String title, String message, String yes, Runnable then) {
+        if (replaceDialog != null) { try { replaceDialog.dismiss(); } catch (RuntimeException ignored) {} }
+        AlertDialog.Builder b = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(title).setMessage(message)
+                .setNegativeButton(yes == null ? "OK" : "Keep", null).setOnDismissListener(d -> { if (replaceDialog == d) replaceDialog = null; });
+        if (yes != null) b.setPositiveButton(yes, (d, w) -> then.run());
+        replaceDialog = b.show();
     }
 
     // ---------------------------------------------------------------- the phone's position while choosing and planning
@@ -342,11 +400,9 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
     private void listen() {
         if (listening || !started || lm == null || !ParkedSpot.hasPermission(this)) return;
         try {
-            Location last = ParkedSpot.lastKnown(this, lm);
-            if (last != null && Parking.usable(Math.max(0, (SystemClock.elapsedRealtimeNanos() - last.getElapsedRealtimeNanos()) / 1_000_000)))
-                here = ParkedSpot.better(here, last);
+            here = ParkedSpot.better(ParkedSpot.usable(here), ParkedSpot.usable(ParkedSpot.lastKnown(this, lm)));
             // a destination that arrived before any position (Find my scooter, a link from another app) gets its route now
-            if (here != null) preview(false);
+            preview(false);
             for (String prov : ParkedSpot.providers(this, lm)) {
                 try {
                     lm.requestLocationUpdates(prov, UPDATE_MS, 0f, onLocation, Looper.getMainLooper());
@@ -381,7 +437,6 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         cancelPreview();
         plan = new Plan(lat, lon, Places.cleanName(name), external, parked);
         note = "";
-        searchPreset = "";
         source.clearEnded();
         startTapped = false;
         hideKeyboard();
@@ -394,6 +449,7 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
     private void dropPlan() {
         cancelPreview();
         plan = null;
+        note = "";
         startTapped = false;
     }
 
@@ -406,7 +462,7 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         if (!started) { cancelPreview(); return; }
         plan = null;
         NavigateActivity a = current;
-        if (a != null) a.startTapped = false;
+        if (a != null) { a.startTapped = false; a.note = ""; }
     }
 
     /** "Resume" of a notification opened this screen and nothing was paused any more (the app had been ended since). */
@@ -429,18 +485,36 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
     private void preview(boolean force) {
         final Plan p = plan;
         if (p == null || source.active()) return;
-        if (!force && (p.busy || p.route != null || !p.error.isEmpty() || p.near)) return;
-        if (here == null) return;               // shown as "waiting for your position"; Start works without a preview
+        if (force) {        // the old result goes also when there is no position yet: the first one then makes a new route
+            cancelPreview();
+            p.route = null;
+            p.error = "";
+            p.missing = new ArrayList<>();
+            p.noData = p.near = false;
+        }
+        here = ParkedSpot.usable(here);
+        long fromAge = SystemClock.elapsedRealtime() - p.fromAt;
+        if (here == null) {                     // shown as "waiting for your position"; Start works without a preview
+            if (!Parking.usable(fromAge)) p.near = false;       // that was hours ago
+            return;
+        }
+        if (!force && p.busy) return;
+        if (!force && (p.route != null || !p.error.isEmpty() || p.near)
+                && !Preview.again(p.near, Geo.distance(p.fromLat, p.fromLon, here.getLatitude(), here.getLongitude()),
+                        Geo.distance(here.getLatitude(), here.getLongitude(), p.lat, p.lon), fromAge, here.hasAccuracy() ? here.getAccuracy() : 0)) return;
         cancelPreview();
-        p.route = null;
+        final double fromLat = here.getLatitude(), fromLon = here.getLongitude();
+        final long fromAt = SystemClock.elapsedRealtime() - ParkedSpot.ageMs(here);
+        final boolean first = !Preview.keep(force, p.route != null);
+        if (first) p.route = null;          // else it stays until the new one is there
         p.error = "";
         p.missing = new ArrayList<>();
         p.noData = false;
         p.near = Geo.distance(here.getLatitude(), here.getLongitude(), p.lat, p.lon) < OsmNavSource.ALREADY_THERE_M;
-        if (p.near) return;
+        if (p.near) { p.route = null; p.madeFrom(fromLat, fromLon, fromAt); return; }
         p.busy = true;
+        p.maps = RoutingFiles.installedNames(this);
         final int gen = previewGen;
-        final double fromLat = here.getLatitude(), fromLon = here.getLongitude();
         final RouteOptions opts = OsmNavSource.options(this);
         final Context app = getApplicationContext();
         boolean ok = source.submit(() -> {
@@ -461,6 +535,7 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
             new Handler(Looper.getMainLooper()).post(() -> {
                 if (plan != p || previewGen != gen) return;         // cancelled, or another destination since
                 p.busy = false;
+                p.madeFrom(fromLat, fromLon, fromAt);
                 p.route = route;
                 if (error != null) {
                     p.error = errorText(app, error);
@@ -468,10 +543,26 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
                     p.noData = error.reason == RouteException.Reason.NO_DATA;
                 }
                 NavigateActivity a = current;
-                if (a != null && a.alive) { a.update(); if (route != null) { a.map.fit(); Ui.show(a.recenter, false); } }
+                if (a != null && a.alive) { a.update(); if (route != null && Preview.fit(first, a.map.moved())) { a.map.fit(); Ui.show(a.recenter, false); } }
             });
         });
-        if (!ok) { p.busy = false; p.error = "No route computed. Try again."; }
+        if (!ok) { p.busy = false; p.route = null; p.madeFrom(fromLat, fromLon, fromAt); p.error = "No route computed. Try again."; }
+    }
+
+    /** A map that came while this screen is open (a download, a file added): the plan that lacked it is tried again, "No offline maps yet." goes. */
+    private void mapsCame() {
+        if (source.active()) return;
+        Plan p = plan;
+        boolean lacking = p != null && !p.busy && (p.noData || !p.missing.isEmpty());
+        if (!lacking && !(p == null && noMapsShown)) return;
+        boolean loading = MapDownloader.status(this).active();
+        Set<String> has = new HashSet<>();
+        for (RoutingFiles.Tile t : RoutingFiles.installed(this)) {
+            // a download puts a map's street names in place after the map: a route made in between would have none
+            if (t.names || !loading || PackSource.namesBytes(t.name) == 0) has.add(t.name);
+        }
+        if (Preview.mapCame(lacking, p == null ? has : p.maps, has)) preview(true);
+        else if (p == null && !has.isEmpty()) render();
     }
 
     /** One line for a route that could not be computed; for missing map data it names the area. */
@@ -495,7 +586,7 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         if (!ParkedSpot.hasFine(this)) { askLocation(); return; }
         startTapped = true;                     // a second tap does nothing
         // a preview still running is not wanted any more: stop it now, so the navigation's first route does not wait behind it
-        final Route shown = p.busy ? null : p.route;
+        final Route shown = p.route;            // also while a newer one is computed: the navigation drops it when the rider is too far from its beginning
         cancelPreview();
         if (!p.parked) {                        // the parked spot moves: it is never a "recent" place
             reloadPlaces();
@@ -505,6 +596,9 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         }
         if (!source.start(this, p.lat, p.lon, title(p.name, p.lat, p.lon), OsmNavSource.options(this), shown)) { startTapped = false; render(); return; }
         plan = null;
+        note = "";
+        searchPreset = searchMessage = "";
+        found = new ArrayList<>();
         render();
         map.fit();
         Ui.show(recenter, false);
@@ -518,11 +612,15 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
     private String mode() {
         boolean osm = Config.SOURCE_OSM.equals(Config.navSource(this));
         return (source.active() ? "nav" : plan != null ? "plan" : "choose") + osm + ParkedSpot.hasFine(this) + ParkedSpot.hasPermission(this)
-                + Perms.locationOn(this) + source.snapshot().ended + source.paused() + note;
+                + Perms.locationOn(this) + Perms.saverStopsGps(this) + source.snapshot().ended + source.paused() + note;
     }
 
-    private void render() {
-        if (!alive) return;
+    private void render() { if (alive) place.keep(this::build); }
+
+    private void build() {
+        boolean typing = search != null && search.hasFocus();
+        int cursor = search == null ? -1 : search.getSelectionStart();
+        if (search != null) searchPreset = search.getText().toString();        // what is typed stays when the page is built again
         root.removeAllViews();
         if (mapFrame.getParent() != null) ((ViewGroup) mapFrame.getParent()).removeView(mapFrame);
         arrow = null;
@@ -538,21 +636,27 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         if (snap.active) buildNavigating();
         else if (plan != null) buildPlan();
         else buildChoose(snap);
+        if (search != null && cursor >= 0) {
+            search.setSelection(Math.min(cursor, search.length()));
+            if (typing) search.requestFocus();
+        }
         root.addView(Ui.small(this, Osm.MAP_NOTE), Ui.block(this, 14));
         update();
     }
+
+    private static final String SAVER = OsmNavSource.SAVER + " Switch it off or keep the screen on.";
 
     /** What stands in the way of a navigation, each with its one line and button. */
     private void blockers() {
         if (!Config.SOURCE_OSM.equals(Config.navSource(this))) {
             warn("Navigation is set to Google Maps.", "Use OpenStreetMap", v -> {
-                Config.p(this).edit().putString(Config.NAV_SOURCE, Config.SOURCE_OSM).apply();
+                SettingsActivity.setSource(this, true);
                 render();
             });
         }
         if (!ParkedSpot.hasFine(this)) {
             boolean blocked = Perms.anyBlocked(this, ParkedSpot.permissions()), approx = ParkedSpot.hasPermission(this);
-            warn((approx ? "Navigation needs precise location." : "Navigation needs location.") + (blocked ? " " + Perms.blockedText("Location") : ""),
+            warn((approx ? "Navigation needs precise location." : "Navigation needs location.") + (blocked ? " " + Perms.blockedLocationText(this) : ""),
                     blocked ? "Open the phone's settings" : approx ? "Allow precise location" : "Allow location", v -> askLocation());
         } else if (!Perms.locationOn(this)) {
             warn("Location is off.", "Open Location settings", v -> Perms.openLocationSettings(this));
@@ -596,7 +700,9 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         root.addView(Ui.text(this, title(p.name, p.lat, p.lon), Ui.T_HEAD, Ui.TEXT, true), Ui.block(this, 4));
         // a label from another app says nothing about where it leads: the coordinates go with it
         if (p.external) root.addView(Ui.small(this, (p.name.isEmpty() ? "" : Places.coordinates(p.lat, p.lon) + " \u00B7 ") + "From another app"), Ui.block(this, 2));
+        if (!note.isEmpty()) root.addView(Ui.text(this, note, Ui.T_SMALL, Ui.WARN, false), Ui.block(this, 4));
         planSummary = Ui.text(this, Ui.T_BODY, Ui.DIM, false);
+        planSummary.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
         root.addView(planSummary, Ui.block(this, 2));
         // the action directly under the summary: Start and Cancel, then what a failed plan offers, then the warnings and the map
         LinearLayout row = Ui.row(this);
@@ -606,19 +712,21 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         root.addView(row, Ui.block(this, 8));
         retryButton = Ui.secondary(this, "Try again", v -> { preview(true); update(); });
         root.addView(retryButton, Ui.block(this, 8));
-        missingButton = Ui.secondary(this, "Download the map", v -> {
+        missingButton = Ui.secondary(this, MapsActivity.getLabel(this), v -> {
             Plan q = plan;
             if (q != null && !q.missing.isEmpty()) startActivity(MapsActivity.intent(this, q.missing));
             else startActivity(new Intent(this, MapsActivity.class));
         });
         root.addView(missingButton, Ui.block(this, 8));
         blockers();
+        if (Perms.saverStopsGps(this)) warn(SAVER, "Open Battery Saver settings", v -> Perms.openSaverSettings(this));
         root.addView(mapFrame, Ui.block(this, 10, 280));
         LinearLayout avoid = Ui.card(this);
         avoid.addView(Ui.label(this, "Avoid"));
         avoidToggles(this, avoid, () -> { preview(true); update(); });
         root.addView(avoid, Ui.block(this, 12));
         root.addView(Ui.quiet(this, "Save as favorite", v -> saveFavourite(p)), Ui.block(this, 8));
+        if (!p.saveNote.isEmpty()) root.addView(Ui.text(this, p.saveNote, Ui.T_SMALL, p.saveFailed ? Ui.WARN : Ui.OK, false), Ui.block(this, 2));
     }
 
     /** The three "avoid" switches, kept in the settings. Shared with Settings. */
@@ -661,13 +769,14 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
             String text = snap.ended == OsmNavSource.END_ARRIVED ? "You have arrived." : OsmNavSource.endText(snap.ended);
             card.addView(Ui.text(this, text, Ui.T_BODY, snap.ended == OsmNavSource.END_ARRIVED ? Ui.OK : Ui.WARN, false));
             if (snap.ended == OsmNavSource.END_NO_DATA)
-                card.addView(Ui.secondary(this, "Download the map", v -> startActivity(snap.missingTiles.isEmpty() ? new Intent(this, MapsActivity.class)
+                card.addView(Ui.secondary(this, MapsActivity.getLabel(this), v -> startActivity(snap.missingTiles.isEmpty() ? new Intent(this, MapsActivity.class)
                         : MapsActivity.intent(this, snap.missingTiles))), Ui.block(this, 8));
             root.addView(card, Ui.block(this, 4));
         }
         if (!note.isEmpty()) root.addView(Ui.text(this, note, Ui.T_SMALL, Ui.WARN, false), Ui.block(this, 4));
         blockers();
-        if (RoutingFiles.installedNames(this).isEmpty()) {
+        noMapsShown = RoutingFiles.installedNames(this).isEmpty();
+        if (noMapsShown) {
             warn("No offline maps yet.", "Offline maps", v -> startActivity(new Intent(this, MapsActivity.class)));
         }
         if (Geocoder.isPresent()) {
@@ -689,6 +798,7 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
             box.addView(Ui.oneLine(go), gp);
             root.addView(box, Ui.block(this, 8));
             searchState = Ui.text(this, searchMessage, Ui.T_SMALL, Ui.DIM, false);
+            searchState.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
             root.addView(searchState, Ui.block(this, 4));
             results = Ui.column(this);
             root.addView(results);
@@ -764,6 +874,7 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
             if (s.gpsOff) hint = "Location is off.";
             else if (!s.hasFix) hint = now - s.startedAt > GPS_SLOW_MS ? "Still waiting for GPS. It works best under open sky." : "";
             else if (now - s.fixAt > GPS_LOST_MS && s.status != NavSession.Status.ARRIVED) hint = "No GPS signal.";
+            if (!s.gpsOff && Perms.saverStopsGps(this)) hint += (hint.isEmpty() ? "" : "\n") + SAVER;
             // not in the first seconds: the dash service takes the "location" type on a moment after Start
             if (!s.backgroundOk && now - s.startedAt > 3000) hint += (hint.isEmpty() ? "" : "\n") + "Keep this screen open.";
             DashService svc = DashService.get();
@@ -790,7 +901,7 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         String text;
         boolean bad = false;
         if (p.near) { text = OsmNavSource.endText(OsmNavSource.END_ALREADY_THERE); bad = true; }
-        else if (p.busy) text = "Finding route\u2026";
+        else if (p.busy && p.route == null) text = "Finding route\u2026";
         else if (!p.error.isEmpty()) { text = p.error; bad = true; }
         else if (p.route != null) {
             text = OsmNavSource.summary(this, p.route);
@@ -802,9 +913,8 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         }
         else text = ParkedSpot.hasPermission(this) ? "Waiting for your position\u2026" : "";
         if (planSummary != null) {
-            planSummary.setText(text);
             planSummary.setTextColor(bad ? Ui.WARN : Ui.DIM);
-            Ui.show(planSummary, !text.isEmpty());
+            Ui.say(planSummary, text);
         }
         boolean noMap = p.noData || !p.missing.isEmpty(), failed = !p.error.isEmpty();
         if (missingButton != null) Ui.show(missingButton, noMap);
@@ -838,7 +948,6 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         final String q = text == null ? "" : text.trim();
         if (q.length() < 2) { searchSay("Type at least two letters.", false); return; }
         hideKeyboard();
-        searchPreset = "";
         // coordinates typed in need no search
         GeoUri typed = GeoUri.parse(q);
         if (typed != null) { setPlan(typed.lat, typed.lon, typed.label == null ? "" : typed.label); return; }
@@ -909,9 +1018,8 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
     private void searchSay(String msg, boolean warn) {
         searchMessage = msg;
         if (searchState == null) return;
-        searchState.setText(msg);
         searchState.setTextColor(warn ? Ui.WARN : Ui.DIM);
-        Ui.show(searchState, !msg.isEmpty());
+        Ui.say(searchState, msg);
     }
 
     private static String label(Address a) {
@@ -937,11 +1045,8 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         for (Address a : found) {
             final String name = label(a);
             final double lat = a.getLatitude(), lon = a.getLongitude();
-            Button b = Ui.secondary(this, name.isEmpty() ? Places.coordinates(lat, lon) : name, v -> {
-                found = new ArrayList<>();
-                searchMessage = "";
-                setPlan(lat, lon, name);
-            });
+            // the words and the results stay, so Back from the wrong one shows the others
+            Button b = Ui.secondary(this, name.isEmpty() ? Places.coordinates(lat, lon) : name, v -> setPlan(lat, lon, name));
             b.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
             results.addView(b, Ui.block(this, 6));
         }
@@ -953,15 +1058,26 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         String[] names = {Places.HOME, Places.WORK, "Another name\u2026"};
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Save as")
                 .setItems(names, (d, which) -> {
-                    if (which < 2) { keepFavourite(names[which], p.lat, p.lon); return; }
-                    askName("Name this place", p.external ? "" : p.name, n -> keepFavourite(n, p.lat, p.lon));
+                    if (which < 2) { keepFavourite(names[which], p); return; }
+                    askName("Name this place", p.external ? "" : p.name, n -> keepFavourite(n, p));
                 }).setNegativeButton("Cancel", null).show();
     }
 
-    private void keepFavourite(String name, double lat, double lon) {
+    /** The name may stand for another place already: that one goes only after a yes. */
+    private void keepFavourite(String name, Plan p) {
         reloadPlaces();
-        if (places.setFavourite(name, lat, lon)) { savePlaces(); note = ""; }
-        else note = places.favouritesFull(name) ? "Could not save: " + Places.MAX_FAVOURITES + " favorites is the limit. Delete one first."
+        Places.Place old = places.replacedBy(name, p.lat, p.lon);
+        if (old == null) { putFavourite(name, p); return; }
+        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Replace " + old.name + "?")
+                .setMessage("It is saved for another place.")
+                .setPositiveButton("Replace", (d, w) -> putFavourite(name, p)).setNegativeButton("Cancel", null).show();
+    }
+
+    private void putFavourite(String name, Plan p) {
+        reloadPlaces();
+        p.saveFailed = !places.setFavourite(name, p.lat, p.lon);
+        if (!p.saveFailed) { savePlaces(); p.saveNote = "Saved as " + places.favourite(name).name + "."; }
+        else p.saveNote = places.favouritesFull(name) ? "Could not save: " + Places.MAX_FAVOURITES + " favorites is the limit. Delete one first."
                 : "Could not save: give it a name.";
         render();
     }

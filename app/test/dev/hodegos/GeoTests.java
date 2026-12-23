@@ -104,6 +104,14 @@ final class GeoTests {
                         && Parking.takeNewFix(0, 2000, 500) && !Parking.takeNewFix(8, 2000, 0) && Parking.takeNewFix(8, -1, 800),
                 "the phone's position on the Find screen: the newest position wins, also a less accurate one; only one far worse (over 3 times the radius and over 50 m) "
                         + "waits while the one shown is under ten seconds old");
+        check(Parking.keepLast(8, 40_000, 1200) && Parking.keepLast(8, 60_000, 1200) && !Parking.keepLast(8, 60_001, 1200) && !Parking.keepLast(8, 40_000, 600)
+                        && Parking.keepLast(8, 40_000, 0) && !Parking.keepLast(0, 5000, 1200) && !Parking.keepLast(8, -1, 1200)
+                        && !Parking.keepLast(8, 0, 50) && Parking.keepLast(8, 0, 51),
+                "parked spot in a garage: a cell tower's position does not replace the good one from at most a minute before, unless the scooter may have gone further since");
+        check(Parking.keepRadius(8, 40_000) == 608 && Parking.keepRadius(8, 40_000) < Parking.keepRadius(1200, 3000)
+                        && Parking.keepRadius(30, 1000) < Parking.keepRadius(8, 40_000)
+                        && Parking.keepRadius(8, 60_001) == Float.MAX_VALUE && Parking.keepRadius(0, 1000) == Float.MAX_VALUE && Parking.keepRadius(8, -1) == Float.MAX_VALUE,
+                "parked spot in a garage: of the positions the phone had, a good one 40 s old is held on to rather than a cell tower's from just now");
         check(!Parking.movedSince(1000, 1000) && !Parking.movedSince(1000, 1000 + 3 * 60_000) && Parking.movedSince(1000, 1001 + 3 * 60_000)
                         && !Parking.movedSince(0, 999_999_999) && !Parking.movedSince(999_999_999, 0),
                 "parked spot: a parking that could not be saved well after the spot shown means the scooter may have moved");
@@ -114,6 +122,10 @@ final class GeoTests {
                         && Parking.missedNote(5000, Parking.MISSED_BACKGROUND, 5000).isEmpty() && Parking.missedNote(5000, Parking.MISSED_BACKGROUND, 9000).isEmpty(),
                 "parked spot not saved: the Find screen says so and why (started in the background: open the app before riding; or no location); "
                         + "nothing once a spot was saved after it");
+        String notAllowed = Parking.missedNote(5000, Parking.MISSED_NOT_ALLOWED, 1000);
+        check(notAllowed.contains("could not be saved") && notAllowed.contains("not allowed") && !notAllowed.contains("gave no location")
+                        && Parking.missedNote(5000, Parking.MISSED_NOT_ALLOWED, 9000).isEmpty(),
+                "parked spot not saved because location was not allowed: said as such");
         ZoneId zone = ZoneId.of("America/Chicago");
         long now = ZonedDateTime.of(2030, 1, 19, 14, 30, 0, 0, zone).toInstant().toEpochMilli();
         long today = ZonedDateTime.of(2030, 1, 19, 9, 16, 0, 0, zone).toInstant().toEpochMilli();

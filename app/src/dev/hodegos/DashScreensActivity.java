@@ -6,6 +6,7 @@ import android.content.ClipData;
 import android.content.Intent;
 import android.graphics.Bitmap;
 import android.graphics.BitmapFactory;
+import android.graphics.Typeface;
 import android.net.Uri;
 import android.os.Bundle;
 import android.view.Gravity;
@@ -25,6 +26,7 @@ import java.io.File;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * Dash screens: choose what the dash's clock, speedometer, weather and photo screens look like.
@@ -51,7 +53,11 @@ public class DashScreensActivity extends Activity implements DashService.Listene
     private ProgressBar progress;
     /** The fixed bar under the scrolling page: Send, its progress and its result line. */
     private LinearLayout sendBar;
+    private LinearLayout darkness;
     private boolean alive, sending, importing;
+    private KeepPlace place;
+    /** How far each sideways row is scrolled ({@link Ui#sideways}). */
+    private final java.util.Map<String, Integer> rowsAt = new java.util.HashMap<>();
     private int generation;
     private String resultText = "";
     private int resultColor = Ui.DIM;
@@ -79,6 +85,7 @@ public class DashScreensActivity extends Activity implements DashService.Listene
         renderer = new ThemeRenderer(store);
         alive = true;
         LinearLayout root = Ui.column(this);
+        place = new KeepPlace(root);
         root.setBackgroundColor(Ui.BG);
         root.addView(Ui.appBar(this, "Dash screens", true));
         tabBar = Ui.row(this);
@@ -120,8 +127,16 @@ public class DashScreensActivity extends Activity implements DashService.Listene
         super.onNewIntent(i);
         setIntent(i);
         String want = i.getStringExtra(EXTRA_TAB);
-        if (want == null || sending || importing) return;
+        if (want == null) return;
+        if (busy()) { newTiles(); return; }
         for (String t : TABS) if (t.equals(want)) openTab(t);
+    }
+
+    /** A design may have been added from a file (ImportActivity) without this screen being told. */
+    private void newTiles() {
+        if (tiles == null) return;
+        generation++;
+        buildTiles();
     }
 
     /** Nothing that changes designs or photos may start while a send or an import runs. */
@@ -170,7 +185,9 @@ public class DashScreensActivity extends Activity implements DashService.Listene
 
     // ---------------------------------------------------------------- tabs
 
-    private void buildTabs() {
+    private void buildTabs() { place.keep(this::drawTabs); }
+
+    private void drawTabs() {
         tabBar.removeAllViews();
         for (int i = 0; i < TABS.length; i++) {
             final String t = TABS[i];
@@ -182,8 +199,11 @@ public class DashScreensActivity extends Activity implements DashService.Listene
             cell.setBackground(Ui.ripple(this, on ? Ui.CARD_HI : Ui.BG, 16, on ? Ui.ACCENT : 0));
             ImageView ic = Ui.icon(this, TAB_ICONS[i], 26, on ? Ui.ACCENT : Ui.DIM);
             cell.addView(ic);
-            TextView l = Ui.text(this, TAB_LABELS[i], 14, on ? Ui.TEXT : Ui.DIM, on);
-            l.setMaxLines(1);
+            TextView l = new Ui.FitText(this, 14, 9);       // a quarter of the screen: "Weather" at 200 % needs the 9
+            l.setText(TAB_LABELS[i]);
+            l.setTextColor(on ? Ui.TEXT : Ui.DIM);
+            l.setPadding(0, Ui.dp(this, 3), 0, Ui.dp(this, 3));
+            if (on) l.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
             // the label sits in the middle under its icon, whatever width the text view was given
             l.setGravity(Gravity.CENTER_HORIZONTAL);
             l.setTextAlignment(View.TEXT_ALIGNMENT_CENTER);
@@ -208,15 +228,10 @@ public class DashScreensActivity extends Activity implements DashService.Listene
             sel = Faces.selected(this, tab);
             if (sel == null) sel = Faces.applied(this, tab);
             if (sel == null) sel = Designs.builtIn(tab).get(0);
-            adoptDashUnit(sel);
+            Designs.adoptUnit(sel);
         }
         Ui.animate(content);
         render();
-    }
-
-    /** Built-in speedometers carry the dash's own unit (km/h or mph, as read at connect); the user's designs keep what the editor set. */
-    private static void adoptDashUnit(ThemeSpec s) {
-        if (s != null && ThemeSpec.SPEEDOMETER.equals(s.kind) && Designs.isBuiltIn(s)) s.unit = ThemeSpec.defaultUnit;
     }
 
     /**
@@ -231,7 +246,9 @@ public class DashScreensActivity extends Activity implements DashService.Listene
 
     // ---------------------------------------------------------------- content
 
-    private void render() {
+    private void render() { place.keep(this::draw); }
+
+    private void draw() {
         generation++;
         ui.removeCallbacks(dimApply);
         selLook = null;
@@ -240,6 +257,7 @@ public class DashScreensActivity extends Activity implements DashService.Listene
         tiles = null;
         weatherLine = null;
         expLine = null;
+        darkness = null;
         preview = new Ui.Round(this);
         LinearLayout.LayoutParams pp = new LinearLayout.LayoutParams(Ui.dp(this, 236), Ui.dp(this, 236));
         pp.gravity = Gravity.CENTER_HORIZONTAL;
@@ -261,10 +279,12 @@ public class DashScreensActivity extends Activity implements DashService.Listene
         sendBar.removeAllViews();
         result = Ui.text(this, Ui.T_SMALL, Ui.DIM, false);
         result.setMaxLines(3);
+        result.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);     // "Done. The dash has your new clock."
         result.setEllipsize(android.text.TextUtils.TruncateAt.END);
         sendBar.addView(result, Ui.block(this, 0));
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setMax(100);
+        progress.setContentDescription("Sending");
         progress.setProgressTintList(android.content.res.ColorStateList.valueOf(Ui.ACCENT));
         progress.setVisibility(View.GONE);
         sendBar.addView(progress, Ui.block(this, 4));
@@ -288,8 +308,7 @@ public class DashScreensActivity extends Activity implements DashService.Listene
 
     private void designControls() {
         content.addView(Ui.label(this, "Designs"), Ui.block(this, 14));
-        HorizontalScrollView hs = new HorizontalScrollView(this);
-        hs.setHorizontalScrollBarEnabled(false);
+        HorizontalScrollView hs = Ui.sideways(this, rowsAt, "designs " + tab);
         hs.setClipToPadding(false);
         tiles = Ui.row(this);
         tiles.setGravity(Gravity.TOP);
@@ -298,8 +317,7 @@ public class DashScreensActivity extends Activity implements DashService.Listene
         buildTiles();
 
         content.addView(Ui.label(this, "Accent color"), Ui.block(this, 12));
-        HorizontalScrollView as = new HorizontalScrollView(this);
-        as.setHorizontalScrollBarEnabled(false);
+        HorizontalScrollView as = Ui.sideways(this, rowsAt, "accents " + tab);
         LinearLayout chips = Ui.row(this);
         for (int i = 0; i < Designs.ACCENTS.length; i++) {
             final int col = Designs.ACCENTS[i];
@@ -324,17 +342,17 @@ public class DashScreensActivity extends Activity implements DashService.Listene
         row.addView(Ui.oneLine(Ui.secondary(this, "Customize", v -> { if (!busy()) edit(sel); })), Ui.share(this, true));
         content.addView(row, Ui.block(this, 12));
         if (sel.hasPhoto()) {
-            content.addView(Ui.slider(this, "Photo darkness", 0, 90, sel.dim, v -> {
+            darkness = Ui.slider(this, "Photo darkness", 0, 90, sel.dim, v -> {
                 if (busy()) return;
                 sel.dim = v;
                 ui.removeCallbacks(dimApply);
                 ui.postDelayed(dimApply, 80);
-            }), Ui.block(this, 8));
+            });
+            content.addView(darkness, Ui.block(this, 8));
             content.addView(Ui.quiet(this, "Remove photo", v -> {
                 if (busy()) return;
                 ui.removeCallbacks(dimApply);
-                ThemeSpec base = Designs.isBuiltIn(sel) ? Designs.make(sel.kind, sel.style, sel.accent) : null;
-                sel.bgMode = base != null ? base.bgMode : ThemeSpec.BG_SOLID;
+                sel.bgMode = Faces.backgroundUnder(this, sel);
                 sel.photo = "";
                 changed(true);
             }));
@@ -404,7 +422,9 @@ public class DashScreensActivity extends Activity implements DashService.Listene
         return photoOk;
     }
 
-    private void buildTiles() {
+    private void buildTiles() { place.keep(this::drawTiles); }
+
+    private void drawTiles() {
         tiles.removeAllViews();
         final int gen = generation;
         List<ThemeSpec> all = new ArrayList<>();
@@ -516,7 +536,14 @@ public class DashScreensActivity extends Activity implements DashService.Listene
 
     private void refreshState() {
         if (sendBtn == null || !alive) return;
+        if (!isPhotoTab() && !busy() && Designs.adoptUnit(sel)) {      // the dash has just said which unit it uses
+            selLook = null;
+            refreshPreview();
+            newTiles();
+        }
+        if (darkness != null) Ui.enableSlider(darkness, !busy());       // while it sends, a change would not count
         boolean conn = connected();
+        boolean running = sending || Faces.isBusy();     // also a send that an earlier instance of this screen, or the queue, started
         boolean pending = Faces.hasPending(this, tab);
         String state;
         boolean canSend, onDash, queuedIsThis;
@@ -534,7 +561,7 @@ public class DashScreensActivity extends Activity implements DashService.Listene
             queuedIsThis = lookOf(Faces.pendingJson(this, tab)).equals(selLook());
             Ui.show(expLine, false);
         }
-        removeBtn.setEnabled(conn && !sending);
+        removeBtn.setEnabled(conn && !running);
         if (pending) {
             // say what will really go out: the queue holds a copy made when it was queued
             String when = conn ? "as soon as the dash is free" : "when the dash connects";
@@ -542,9 +569,9 @@ public class DashScreensActivity extends Activity implements DashService.Listene
         }
         stateLine.setText(state);
         stateLine.setTextColor(pending ? Ui.WARN : onDash ? Ui.OK : Ui.HINT);
-        sendBtn.setEnabled(canSend && !sending && !importing);
-        sendBtn.setText(sending ? "Sending\u2026" : conn ? "Send to dash" : pending && queuedIsThis ? "Cancel sending" : "Send when the dash connects");
-        Ui.show(unqueueBtn, pending && (conn || !queuedIsThis) && !sending);
+        sendBtn.setEnabled(canSend && !running && !importing);
+        sendBtn.setText(running ? "Sending\u2026" : conn ? "Send to dash" : pending && queuedIsThis ? "Cancel sending" : "Send when the dash connects");
+        Ui.show(unqueueBtn, pending && (conn || !queuedIsThis) && !running);
         String text = resultText;
         int color = resultColor;
         if (text.isEmpty()) {
@@ -552,9 +579,8 @@ public class DashScreensActivity extends Activity implements DashService.Listene
             if (!gaveUp.isEmpty()) { text = gaveUp; color = Ui.WARN; }
             else if (!conn) { text = "Dash not connected."; color = Ui.WARN; }
         }
-        result.setText(text);
         result.setTextColor(color);
-        Ui.show(result, !text.isEmpty());
+        Ui.say(result, text);
         if (weatherLine != null) weatherLine.setText(WeatherFeed.status(this));
     }
 
@@ -566,7 +592,8 @@ public class DashScreensActivity extends Activity implements DashService.Listene
 
     // ---------------------------------------------------------------- actions
 
-    private Faces.Callback callback() {
+    /** failed = what a failure is called when this screen is gone by then: "Not sent: ". */
+    private Faces.Callback callback(String failed) {
         final String forTab = tab;
         return new Faces.Callback() {
             @Override public void progress(String text, int percent) {
@@ -582,7 +609,10 @@ public class DashScreensActivity extends Activity implements DashService.Listene
             @Override public void done(boolean ok, String text) {
                 runOnUiThread(() -> {
                     sending = false;
-                    if (!alive) return;
+                    if (!alive) {
+                        if (!ok) Faces.keepError(getApplicationContext(), forTab, failed + text);
+                        return;
+                    }
                     if (progress != null) progress.setVisibility(View.GONE);
                     if (forTab.equals(tab)) say(text, ok ? Ui.OK : Ui.WARN); else refreshState();
                 });
@@ -614,15 +644,15 @@ public class DashScreensActivity extends Activity implements DashService.Listene
         say("Preparing\u2026", Ui.DIM);
         progress.setVisibility(View.VISIBLE);
         progress.setIndeterminate(true);
-        if (isPhotoTab()) Faces.sendPhoto(this, Faces.selectedPhoto(this), callback());
-        else Faces.send(this, sel, callback());
+        if (isPhotoTab()) Faces.sendPhoto(this, Faces.selectedPhoto(this), callback("Not sent: "));
+        else Faces.send(this, sel, callback("Not sent: "));
     }
 
     private void remove() {
         if (sending || importing) return;
         sending = true;
         say("Asking the dash\u2026", Ui.DIM);
-        Faces.remove(this, tab, callback());
+        Faces.remove(this, tab, callback("Not removed: "));
     }
 
     private void edit(ThemeSpec s) {
@@ -646,7 +676,9 @@ public class DashScreensActivity extends Activity implements DashService.Listene
         if (busy()) return;
         ui.removeCallbacks(dimApply);
         try {
+            String under = Faces.backgroundUnder(this, sel);
             sel = store.duplicate(sel);
+            Faces.keepBackground(this, sel.id, under);
             changed(true);
             say("Copied as \"" + sel.name + "\".", Ui.OK);
         } catch (Exception e) {
@@ -666,8 +698,9 @@ public class DashScreensActivity extends Activity implements DashService.Listene
                     ThemeSpec queued = Faces.pending(this, tab);
                     if (queued != null && sel.id.equals(queued.id)) Faces.cancelPending(this, tab);
                     store.delete(sel.id);
+                    Faces.forgetBackground(this, sel.id);
                     sel = Designs.builtIn(tab).get(0);
-                    adoptDashUnit(sel);
+                    Designs.adoptUnit(sel);
                     Faces.setSelected(this, sel);
                     store.collectPhotos(Faces.photosInUse(this));
                     resultText = "";
@@ -714,11 +747,21 @@ public class DashScreensActivity extends Activity implements DashService.Listene
         importing = true;
         ui.removeCallbacks(dimApply);
         say("Reading the design file\u2026", Ui.DIM);
-        new Thread(() -> {
+        // the app that holds the file may never answer: whichever comes first, the file or the time limit, decides
+        final AtomicBoolean settled = new AtomicBoolean();
+        final Thread reader = new Thread(() -> {
             ThemeSpec saved = null;
             String error = null;
-            try { saved = DesignImport.save(getApplicationContext(), DesignImport.read(getApplicationContext(), uri)); }
-            catch (Exception e) { error = DesignImport.words(e); }
+            boolean inTime = false;
+            try {
+                DesignImport.Checked d = DesignImport.read(getApplicationContext(), uri);
+                inTime = settled.compareAndSet(false, true);
+                if (!inTime) return;
+                saved = DesignImport.save(getApplicationContext(), d);
+            } catch (Exception e) {
+                if (!inTime && !settled.compareAndSet(false, true)) return;
+                error = DesignImport.words(e);
+            }
             final ThemeSpec got = saved;
             final String err = error;
             runOnUiThread(() -> {
@@ -732,12 +775,20 @@ public class DashScreensActivity extends Activity implements DashService.Listene
                 render();
                 say("Imported \"" + sel.name + "\".", Ui.OK);
             });
-        }, "hodegos-import").start();
+        }, "hodegos-import");
+        reader.setDaemon(true);
+        reader.start();
+        ui.postDelayed(() -> {
+            if (!settled.compareAndSet(false, true)) return;
+            reader.interrupt();
+            importing = false;
+            if (alive) say(DesignImport.TOO_SLOW, Ui.WARN);
+        }, DesignImport.READ_TIMEOUT_MS);
     }
 
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
-        if (res != RESULT_OK || data == null) return;
+        if (res != RESULT_OK || data == null) { newTiles(); return; }
         switch (req) {
             case REQ_BG_PICK: case REQ_GALLERY_PICK:
                 if (data.getData() != null) {
@@ -749,6 +800,7 @@ public class DashScreensActivity extends Activity implements DashService.Listene
             case REQ_BG_CROP: {
                 String name = data.getStringExtra(PhotoCropActivity.RESULT_PHOTO);
                 if (name == null || sel == null || busy()) break;
+                if (isOwn(sel)) Faces.keepBackground(this, sel.id, Faces.backgroundUnder(this, sel));
                 sel.photo = name;
                 sel.bgMode = ThemeSpec.BG_PHOTO;
                 changed(true);

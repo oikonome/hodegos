@@ -168,7 +168,7 @@ final class Ui {
         return t;
     }
 
-    static TextView title(Context c, String s) { return text(c, s, T_TITLE, TEXT, true); }
+    static TextView title(Context c, String s) { return heading(text(c, s, T_TITLE, TEXT, true), true); }
 
     static TextView body(Context c, String s) { return text(c, s, T_BODY, DIM, false); }
 
@@ -178,6 +178,12 @@ final class Ui {
     static TextView label(Context c, String s) {
         TextView t = text(c, s.toUpperCase(java.util.Locale.US), T_LABEL, HINT, true);
         t.setLetterSpacing(0.1f);
+        return heading(t, true);
+    }
+
+    /** A heading for screen readers, which can go from one to the next (Android 9 and newer). */
+    static TextView heading(TextView t, boolean on) {
+        if (Build.VERSION.SDK_INT >= 28) t.setAccessibilityHeading(on);
         return t;
     }
 
@@ -211,13 +217,13 @@ final class Ui {
     }
 
     /**
-     * For a button that shares a row with others: one line, and the text shrinks (down to 12sp) before it
-     * would wrap in the middle of a word at a large font size or on a narrow screen.
+     * For a button that shares a row with others: one line, and the text shrinks (down to 8sp, which is
+     * 16dp at the largest font size) before it would be cut at a large font size or on a narrow screen.
      */
     static Button oneLine(Button b) {
         b.setMaxLines(1);
         b.setEllipsize(TextUtils.TruncateAt.END);
-        b.setAutoSizeTextTypeUniformWithConfiguration(12, T_BODY, 1, TypedValue.COMPLEX_UNIT_SP);
+        b.setAutoSizeTextTypeUniformWithConfiguration(8, T_BODY, 1, TypedValue.COMPLEX_UNIT_SP);
         return b;
     }
 
@@ -228,6 +234,7 @@ final class Ui {
     static void choice(View v, String name, boolean on) {
         v.setFocusable(true);
         v.setSelected(on);
+        v.setTag(name);             // the same control again after the screen was built anew (KeepPlace)
         if (Build.VERSION.SDK_INT >= 30) {
             v.setContentDescription(name);
             v.setStateDescription(on ? "Selected" : "Not selected");
@@ -300,11 +307,15 @@ final class Ui {
      * for it: a large font size, a narrow screen. Only below that is the end cut with an ellipsis.
      */
     static final class FitText extends TextView {
-        private final int baseSp;
+        private final int baseSp, minSp;
 
-        FitText(Context c, int sp) {
+        FitText(Context c, int sp) { this(c, sp, 11); }
+
+        /** minSp: how small it may get where the room is narrower than a word at a very large font size. */
+        FitText(Context c, int sp, int minSp) {
             super(c);
             baseSp = sp;
+            this.minSp = minSp;
             setTextSize(TypedValue.COMPLEX_UNIT_SP, sp);
             setMaxLines(1);
             setEllipsize(TextUtils.TruncateAt.END);
@@ -313,7 +324,9 @@ final class Ui {
         @Override
         protected void onMeasure(int wSpec, int hSpec) {
             float one = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, 1, getResources().getDisplayMetrics());
-            float px = baseSp * one, min = Math.min(px, 11 * one);
+            // each size converted by itself: from Android 14 on, large text grows less than small text
+            float px = TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, baseSp, getResources().getDisplayMetrics());
+            float min = Math.min(px, TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_SP, minSp, getResources().getDisplayMetrics()));
             CharSequence t = getText();
             if (MeasureSpec.getMode(wSpec) != MeasureSpec.UNSPECIFIED && t != null && t.length() > 0) {
                 int room = MeasureSpec.getSize(wSpec) - getPaddingLeft() - getPaddingRight();
@@ -439,8 +452,31 @@ final class Ui {
         return b;
     }
 
+    /**
+     * A row that scrolls sideways and is made anew at every pick: it starts where the row of that name last stood
+     * (kept in where), so the choice just tapped stays in sight.
+     */
+    static android.widget.HorizontalScrollView sideways(Context c, java.util.Map<String, Integer> where, String name) {
+        android.widget.HorizontalScrollView hs = new android.widget.HorizontalScrollView(c);
+        hs.setHorizontalScrollBarEnabled(false);
+        Integer x = where.get(name);
+        if (x != null) hs.addOnLayoutChangeListener(new View.OnLayoutChangeListener() {
+            @Override public void onLayoutChange(View v, int l, int t, int r, int b, int ol, int ot, int or, int ob) {
+                v.removeOnLayoutChangeListener(this);
+                v.scrollTo(x, 0);           // only now does it know how far it can scroll
+            }
+        });
+        hs.setOnScrollChangeListener((v, sx, sy, ox, oy) -> where.put(name, sx));
+        return hs;
+    }
+
     /** "Label   value" over a slider from min to max. */
     static LinearLayout slider(Context c, String label, int min, int max, int value, IntConsumer onChange) {
+        return slider(c, label, label, min, max, value, onChange);
+    }
+
+    /** says = what a screen reader calls it, where the label alone does not tell which slider this is ("Size"). */
+    static LinearLayout slider(Context c, String label, String says, int min, int max, int value, IntConsumer onChange) {
         LinearLayout col = column(c);
         LinearLayout head = row(c);
         head.addView(text(c, label, T_SMALL, DIM, false), new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
@@ -448,6 +484,8 @@ final class Ui {
         head.addView(val);
         col.addView(head);
         SeekBar sb = new SeekBar(c);
+        sb.setContentDescription(says);
+        if (android.os.Build.VERSION.SDK_INT >= 30) sb.setStateDescription(String.valueOf(value));       // the number shown, not a percentage
         sb.setMax(Math.max(1, max - min));
         sb.setProgress(Math.max(0, Math.min(max - min, value - min)));
         sb.setProgressTintList(ColorStateList.valueOf(ACCENT));
@@ -458,6 +496,7 @@ final class Ui {
         sb.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
                 val.setText(String.valueOf(min + p));
+                if (android.os.Build.VERSION.SDK_INT >= 30) s.setStateDescription(String.valueOf(min + p));
                 if (fromUser) onChange.accept(min + p);
             }
             @Override public void onStartTrackingTouch(SeekBar s) {}
@@ -472,6 +511,8 @@ final class Ui {
         View v = slider.getChildAt(1);
         if (v instanceof SeekBar) ((SeekBar) v).setProgress(Math.max(0, value - min));
     }
+
+    static void enableSlider(LinearLayout slider, boolean on) { slider.getChildAt(1).setEnabled(on); }
 
     /** Round color chip in a 52x56dp touch area; the selected one gets a ring. name is what a screen reader says. */
     static View swatch(Context c, int color, String name, boolean selected, View.OnClickListener l) {
@@ -494,8 +535,11 @@ final class Ui {
     }
 
     /** One of several choices in a row (tabs, modes): filled when selected. One line; the text shrinks before it is cut. */
-    static TextView pill(Context c, String label, boolean selected, View.OnClickListener l) {
-        TextView t = new FitText(c, T_SMALL);
+    static TextView pill(Context c, String label, boolean selected, View.OnClickListener l) { return pill(c, label, selected, l, 11); }
+
+    /** minSp: see {@link FitText}, for several pills that share a row. */
+    static TextView pill(Context c, String label, boolean selected, View.OnClickListener l, int minSp) {
+        TextView t = new FitText(c, T_SMALL, minSp);
         t.setText(label);
         t.setTextColor(selected ? ON_ACCENT : TEXT);
         t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
@@ -580,6 +624,7 @@ final class Ui {
 
     /** Top bar: optional back arrow and the screen title. */
     static LinearLayout appBar(Activity a, String title, boolean back) {
+        a.setTitle(title);          // not shown: a screen reader says it when the screen opens
         LinearLayout bar = row(a);
         bar.setPadding(dp(a, back ? 4 : GRID), dp(a, 8), dp(a, GRID), dp(a, 4));
         if (back) {
@@ -600,7 +645,7 @@ final class Ui {
         t.setTextColor(TEXT);
         t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         t.setPadding(0, dp(a, 3), 0, dp(a, 3));
-        bar.addView(t, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
+        bar.addView(heading(t, true), new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1));
         return bar;
     }
 
@@ -630,6 +675,24 @@ final class Ui {
         AutoTransition t = new AutoTransition();
         t.setDuration(180);
         TransitionManager.beginDelayedTransition(g, t);
+    }
+
+    /** Set a text that is refreshed often: only a changed one, so a screen reader does not say the same words again. */
+    static void setText(TextView t, String s) { if (!s.contentEquals(t.getText())) t.setText(s); }
+
+    /** The text of a result line ("" = no line). Shown first and set then, or a screen reader does not say it. */
+    static void say(TextView t, String s) {
+        show(t, !s.isEmpty());
+        setText(t, s);
+    }
+
+    /** Open a web page in the browser; on a phone without one, show its address. */
+    static void openWeb(Activity a, String url) {
+        try { a.startActivity(new android.content.Intent(android.content.Intent.ACTION_VIEW, android.net.Uri.parse(url))); }
+        catch (RuntimeException e) {
+            new android.app.AlertDialog.Builder(a, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("No browser found")
+                    .setMessage("The address is " + url).setPositiveButton("Close", null).show();
+        }
     }
 
     static void show(View v, boolean visible) { v.setVisibility(visible ? View.VISIBLE : View.GONE); }

@@ -18,10 +18,12 @@ import java.util.function.Predicate;
  * control session: FILE_OFFER CONTINUE every 10 s while the task is open, DONE (or CANCEL) at the end.
  */
 public final class FileTransfer {
-    /** The dash answered the start of a file with a status that is neither OK nor EXIST: it does not take the file. */
+    /** The dash answered the start or the end of a file with a status that is neither OK nor EXIST: it does not take the file. */
     public static final class Refused extends IOException {
         public final int status;
-        Refused(String message, int status) { super(message); this.status = status; }
+        /** At the start, before any of its data. */
+        public final boolean atStart;
+        Refused(String message, int status, boolean atStart) { super(message); this.status = status; this.atStart = atStart; }
     }
 
     public interface Progress { void progress(String msg); }
@@ -122,8 +124,8 @@ public final class FileTransfer {
                 while (open) {
                     try {
                         synchronized (sleepLock) {      // finish() wakes us; it never interrupts a CONTINUE in flight
-                            long end = System.currentTimeMillis() + keepAliveMs;
-                            for (long w = keepAliveMs; open && w > 0; w = end - System.currentTimeMillis()) sleepLock.wait(w);
+                            long end = Mono.ms() + keepAliveMs;
+                            for (long w = keepAliveMs; open && w > 0; w = end - Mono.ms()) sleepLock.wait(w);
                         }
                         if (open) offer(Proto.OFFER_CONTINUE);
                     } catch (InterruptedException e) {
@@ -171,7 +173,7 @@ public final class FileTransfer {
                 Proto.Cmd r = rs.get(i);
                 if (r == null) throw new IOException("no FILE_ACTION UPDATE reply for " + group.get(i).label());
                 if (r.status() == Proto.ST_EXIST) { skip[i] = true; skipped++; if (existed != null) existed.add(group.get(i)); continue; }
-                if (r.status() != Proto.ST_OK) throw new Refused("FILE_ACTION UPDATE " + group.get(i).label() + ": " + Proto.statusName(r.status()), r.status());
+                if (r.status() != Proto.ST_OK) throw new Refused("FILE_ACTION UPDATE " + group.get(i).label() + ": " + Proto.statusName(r.status()), r.status(), true);
                 offset[i] = r.data.length >= 10 ? Hex.u32(r.data, 6) : 0;   // resume offset
                 if (offset[i] > group.get(i).data.length) offset[i] = 0;
             }
@@ -220,7 +222,7 @@ public final class FileTransfer {
                 Proto.Cmd r = rs.get(k);
                 if (r == null) throw new IOException("no UPDATE_END reply for " + f.label());
                 if (r.status() != Proto.ST_OK && r.status() != Proto.ST_EXIST)
-                    throw new IOException("UPDATE_END " + f.label() + ": " + Proto.statusName(r.status()));
+                    throw new Refused("UPDATE_END " + f.label() + ": " + Proto.statusName(r.status()), r.status(), false);
                 long got = r.data.length >= 10 ? Hex.u32(r.data, 6) : -1;
                 if (r.status() == Proto.ST_OK && got >= 0 && got != f.data.length)
                     throw new IOException("UPDATE_END " + f.label() + ": dash received " + got + "/" + f.data.length + " bytes");
@@ -266,7 +268,7 @@ public final class FileTransfer {
 
     /** Theme or gallery package: BEGIN(contentId, total) -> all files -> DONE. */
     public Result uploadPackage(int location, byte[] contentId, List<XFile> files, Progress p) throws IOException {
-        long t0 = System.currentTimeMillis();
+        long t0 = Mono.ms();
         Result res = new Result();
         long total = 0;
         for (XFile f : files) total += f.data.length;
@@ -274,7 +276,7 @@ public final class FileTransfer {
             res.task = t.id;
             if (!t.open) {              // not isOpen(): a link drop right after BEGIN must fail in sendFiles, not report OK
                 res.status = t.beginStatus;
-                res.ms = System.currentTimeMillis() - t0;
+                res.ms = Mono.ms() - t0;
                 return res;
             }
             res.skipped = t.sendFiles(files, p);
@@ -283,7 +285,7 @@ public final class FileTransfer {
             String done = t.finish(Proto.OFFER_DONE);
             if (!"OK".equals(done)) res.status = "DONE:" + done;
         }
-        res.ms = System.currentTimeMillis() - t0;
+        res.ms = Mono.ms() - t0;
         return res;
     }
 

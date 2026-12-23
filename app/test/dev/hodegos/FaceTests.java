@@ -3,14 +3,18 @@ package dev.hodegos;
 import dev.hodegos.nav.NavController;
 import dev.hodegos.nav.NavState;
 import dev.hodegos.proto.Dash;
+import dev.hodegos.proto.DashAnswer;
 import dev.hodegos.proto.FileTransfer;
 import dev.hodegos.proto.Hex;
 import dev.hodegos.proto.LinkGate;
 import dev.hodegos.proto.Proto;
+import dev.hodegos.proto.QueueRetry;
 import dev.hodegos.theme.DesignArchive;
 import dev.hodegos.theme.DesignStore;
 import dev.hodegos.theme.Designs;
 import dev.hodegos.theme.Json;
+import dev.hodegos.theme.PhotoSize;
+import dev.hodegos.theme.SamePlace;
 import dev.hodegos.theme.ThemePackage;
 import dev.hodegos.theme.ThemeSpec;
 import dev.hodegos.weather.Weather;
@@ -160,6 +164,13 @@ final class FaceTests {
             check(store.load(saved.id) == null && store.readPhoto(back.photo) == null && badId && store.photoFile("../../x.jpg") == null,
                     "delete removes the design, unused photos are collected, path-like ids and photo names are refused");
 
+            // a phone that ran out of space left half a photo under the final name
+            File half = store.photoFile(Hex.of(Hex.md5(jpg)) + ".jpg");
+            Files.write(half.toPath(), java.util.Arrays.copyOf(jpg, 20_000));
+            String mended = store.addPhoto(jpg);
+            check(java.util.Arrays.equals(store.readPhoto(mended), jpg) && half.getParentFile().list().length == 1,
+                    "a photo that was cut short is written again, not taken as complete, and nothing else is left in the folder");
+
             // ---- design files (export / import)
             ThemeSpec ex = Designs.make(ThemeSpec.WEATHER, "dusk", Designs.ACCENTS[5]);
             ex.name = "Evening";
@@ -199,11 +210,68 @@ final class FaceTests {
                     "{\"hodegosDesign\":1,\"kind\":\"clock\",\"id\":\"../../x\",\"background\":{\"mode\":\"photo\",\"photo\":\"../../../data/x.jpg\"}}".getBytes())));
             check(sneaky.spec.id.isEmpty() && sneaky.spec.photo.isEmpty() && !sneaky.spec.bgMode.equals(ThemeSpec.BG_PHOTO) && sneaky.photo == null,
                     "a design file cannot name files on this phone (id and photo path ignored)");
+            // what the user reads about a file that broke on the way: plain words, not the reader's own
+            List<String> odd2 = new ArrayList<>();
+            for (int cut : new int[]{file.length / 2, file.length / 4, 60})
+                if (!"java.io.IOException: the design file is damaged".equals(importError(java.util.Arrays.copyOf(file, cut)))) odd2.add(cut + ": " + importError(java.util.Arrays.copyOf(file, cut)));
+            for (String s : new String[]{"{broken", "", "{\"hodegosDesign\":1", "[1]"})
+                if (!"java.io.IOException: the design file is damaged".equals(importError(zip("design.json", s.getBytes())))) odd2.add(s + ": " + importError(zip("design.json", s.getBytes())));
+            String newer = importError(zip("design.json", "{\"hodegosDesign\":99,\"kind\":\"clock\"}".getBytes()));
+            check(odd2.isEmpty() && newer != null && newer.contains("made by a newer version of Hodegos"), "a cut-off or unreadable design file is called damaged, one of a newer version says so " + odd2);
+
+            // a phone that is full: words without a path, and nothing half-written stays
+            ThemeSpec stuck = store.save(Designs.make(ThemeSpec.CLOCK, "neon", Designs.ACCENTS[0]));
+            File inWay = new File(dir, stuck.id + ".json");
+            inWay.delete();
+            Files.createDirectories(new File(inWay, "x").toPath());        // the finished file cannot take its place
+            String full = null;
+            try { store.save(stuck); } catch (IOException e) { full = e.getMessage(); }
+            rmTree(inWay);
+            check("the phone may be out of space".equals(full) && !java.util.Arrays.asList(dir.list()).contains(stuck.id + ".json.tmp") && dir.list((d, n) -> n.endsWith(".tmp")).length == 0,
+                    "a design that cannot be written: plain words (" + full + "), no half-written file left");
+            ThemeSpec smile = Designs.blank(ThemeSpec.CLOCK);
+            smile.name = "x".repeat(32) + "\uD83D\uDEF5 ride";
+            String copied = store.duplicate(smile).name;
+            check(copied.equals("x".repeat(32) + " copy") && store.list(ThemeSpec.CLOCK).stream().anyMatch(s -> s.name.equals(copied)), "the copy of a long name never ends in half an emoji: " + copied);
+
+            String keepUnit = ThemeSpec.defaultUnit;
+            ThemeSpec km = Designs.make(ThemeSpec.SPEEDOMETER, "dusk", Designs.ACCENTS[0]), odd = km.copy();
+            km.unit = "km/h";
+            odd.unit = "knots";
+            byte[] kmFile = DesignArchive.write(km, null), oddFile = DesignArchive.write(odd, null);
+            ThemeSpec.defaultUnit = "mph";
+            String gotMph = DesignArchive.read(new ByteArrayInputStream(kmFile)).spec.unit, gotOdd = DesignArchive.read(new ByteArrayInputStream(oddFile)).spec.unit;
+            km.unit = "mph";
+            byte[] mphFile = DesignArchive.write(km, null);
+            ThemeSpec.defaultUnit = "km/h";
+            String gotKm = DesignArchive.read(new ByteArrayInputStream(mphFile)).spec.unit;
+            ThemeSpec.defaultUnit = keepUnit;
+            check(gotMph.equals("mph") && gotKm.equals("km/h") && gotOdd.equals("knots"),
+                    "an imported speedometer is labelled with this dash's unit, not the sender's: " + gotMph + ", " + gotKm + "; any other label stays: " + gotOdd);
+            String manifest = new String(Files.readAllBytes(new File("app/AndroidManifest.xml").toPath()), StandardCharsets.UTF_8);
+            check(manifest.contains("<data android:mimeType=\"" + DesignArchive.MIME + "\" />"),
+                    "a design is shared with a file type the app itself opens when the address does not show the file name (" + DesignArchive.MIME + ")");
+            String app = "dev.hodegos.";
+            check(Designs.importMayOpen(List.of()) && Designs.importMayOpen(List.of(app + "DashScreensActivity")) && Designs.importMayOpen(List.of(app + "HomeActivity"))
+                            && Designs.importMayOpen(List.of(app + "ImportActivity", app + "SettingsActivity"))
+                            && !Designs.importMayOpen(List.of(app + "ThemeEditorActivity")) && !Designs.importMayOpen(List.of(app + "ImportActivity", app + "PhotoCropActivity"))
+                            && !Designs.importMayOpen(List.of("com.example.picker.PickActivity")),
+                    "a design opened from a file does not close a design being edited: Dash screens opens only when no editor, photo or picker is on top");
             check(DesignArchive.fileName(ex).equals("Evening-weather.hodegos") && DesignArchive.fileName(new ThemeSpec(ThemeSpec.CLOCK)).equals("design-clock.hodegos")
                     && !DesignArchive.fileName(ThemeSpec.fromJson("{\"hodegosDesign\":1,\"kind\":\"clock\",\"name\":\"../a/b\"}")).contains("/"), "share file names are plain");
         } finally {
             rmTree(dir);
         }
+
+        // ---- a screen built anew: where a screen reader goes on
+        List<String> was = List.of("Back", "Date", "Size", "24", "Weekday", "Size", "Glow");
+        check(SamePlace.find(was, 5, was) == 5 && SamePlace.find(was, 5, List.of("Back", "Date", "Size", "24", "More", "Weekday", "Size", "Glow")) == 6,
+                "the same control again, also when others came in before it and another has the same name");
+        check(SamePlace.find(was, 5, List.of("Back", "Date", "Weekday", "Size", "Glow")) == 3, "with fewer controls of that name: the last of them");
+        check(SamePlace.find(List.of("A", "Color, red", "Remove", "B"), 1, List.of("A", "Color, blue", "Remove", "B")) == 1
+                && SamePlace.find(List.of("A", "Photo", "Remove", "B"), 2, List.of("A", "Photo", "B")) == 2 && SamePlace.find(List.of("A", "Remove"), 1, List.of("A")) == 0,
+                "a control that is gone or has another name: what stands in its place now");
+        check(SamePlace.find(was, -1, was) == -1 && SamePlace.find(was, 3, List.of()) == -1 && SamePlace.find(List.of("X"), 0, List.of("A", "B")) == 0, "nothing to go to, and a wholly new screen");
 
         // ---- packages
         StubPainter painter = new StubPainter();
@@ -288,6 +356,19 @@ final class FaceTests {
         check("OK".equals(r6.status) && fd.filesOk == before + 1 && fd.themes.contains(Proto.LOC_GALLERY + "/" + Hex.of(galleryId)), "gallery photo (84 KB JPEG stand-in) uploaded: " + r6);
         check("OK".equals(ft.remove(Proto.LOC_GALLERY)) && fd.themes.stream().noneMatch(k -> k.startsWith(Proto.LOC_GALLERY + "/")), "gallery photo removed");
 
+        // the same over a bad link: frames, acknowledgements and answers get lost or arrive twice
+        List<String> badLog = new ArrayList<>();
+        Object[] bad = SelfTest.fakeDash(badLog, true);
+        FakeDash bfd = (FakeDash) bad[0];
+        Dash bdash = (Dash) bad[1];
+        bdash.ridingPollMs = 1_000_000;
+        FileTransfer.Result b1 = new FileTransfer(bdash).uploadPackage(speedo.location, speedo.contentId, speedo.files, null);
+        check("OK".equals(b1.status) && bfd.filesOk == speedo.files.size() && bfd.filesBad == 0 && bdash.link.resends > 0 && bdash.link.duplicates > 0
+                        && bdash.link.failures == 0 && bfd.problems.isEmpty() && badLog.stream().noneMatch(s -> s.startsWith("closed: ")),
+                "speedometer uploaded over a link that loses and repeats frames: " + b1 + ", " + bdash.link.resends + " resends, " + bdash.link.duplicates + " duplicates, every file whole " + bfd.problems);
+        bdash.close();
+        bfd.stop();
+
         // weather data on the same link: a notify-style send (the dash acks at link level only)
         Weather.Report rep = new Weather.Report();
         rep.place = "Testville"; rep.tempC = 0; rep.cond = Weather.MOSTLY_CLOUDY; rep.slots = 3;
@@ -342,6 +423,38 @@ final class FaceTests {
                 + "{\"name\":\"Nowhere\",\"latitude\":\"x\"}],\"generationtime_ms\":0.6}");
         check(ps.size() == 2 && ps.get(0).label().equals("Springfield, Illinois, United States") && ps.get(0).lat == 39.5 && ps.get(1).label().equals("Springfield Township, United States")
                 && Weather.parseGeocode("{\"generationtime_ms\":0.3}").isEmpty(), "place search answer parsed (2 usable places, none found -> empty list)");
+        check(Weather.retryDelayMs(1) == 60_000 && Weather.retryDelayMs(2) == 3 * 60_000 && Weather.retryDelayMs(3) == 10 * 60_000 && Weather.retryDelayMs(4) == -1 && Weather.retryDelayMs(0) == -1,
+                "weather service not reached: tried again after 1, 3 and 10 minutes, then at the next regular update");
+        IOException limit = Weather.httpError(429, "{\"error\":true,\"reason\":\"Too many requests. Try again in one minute.\"}");
+        check(limit instanceof Weather.Busy && limit.getMessage().equals("the weather service refused: Too many requests. Try again in one minute")
+                        && Weather.httpError(503, "<html>") instanceof Weather.Busy && Weather.httpError(502, null) instanceof Weather.Busy
+                        && !(Weather.httpError(400, "{\"error\":true,\"reason\":\"No such value\"}") instanceof Weather.Busy)
+                        && !(Weather.httpError(404, "") instanceof Weather.Busy) && Weather.httpError(404, "").getMessage().equals("the weather service answered 404"),
+                "a weather service that is busy (429, 5xx) is asked again soon, other refusals are not");
+        String advice = "Springfield, 32\u00B0F, clear\nFor where the phone was earlier. " + Weather.OPEN_TO_UPDATE;
+        check(Weather.updateOnOpen(false, advice, "39.5,-89.5", "40.0,-90.0", true, false) && Weather.updateOnOpen(false, advice, "", "39.5,-89.5", true, false)
+                        && Weather.updateOnOpen(false, "Springfield, 32\u00B0F, clear", "39.5,-89.5", "40.0,-90.0", true, true) && Weather.updateOnOpen(true, "", "", "39.5,-89.5", false, false),
+                "opening the app updates the weather after a failure, when its status said to open the app, and when the dash shows another place");
+        check(!Weather.updateOnOpen(false, advice, "39.5,-89.5", "39.5,-89.5", false, true) && !Weather.updateOnOpen(false, "Springfield", "39.5,-89.5", "39.5,-89.5", true, true)
+                        && !Weather.updateOnOpen(false, "Springfield", "39.5,-89.5", "40.0,-90.0", true, false) && !Weather.updateOnOpen(false, "", "", "40.0,-90.0", true, true),
+                "... and not with nothing newer known, for the same place, or for another place with no dash to show it");
+        check(Weather.alarmInMs(true, true, -1) == 30 * 60_000 && Weather.alarmInMs(true, true, 60_000) == 60_000
+                        && Weather.alarmInMs(false, true, 60_000) == -1 && Weather.alarmInMs(true, false, -1) == -1,
+                "weather: an alarm stands behind the next update or the next try, only with the dash connected and the weather on");
+        check(Weather.waitForFix(0, 1000) && !Weather.waitForFix(1000, 1000) && !Weather.waitForFix(1000, 300_999) && Weather.waitForFix(1000, 301_000),
+                "a phone that gave no position is not waited for again at every screen, only five minutes later");
+        check(!Weather.noPlace(true, true, true).contains("Switch Location on") && Weather.noPlace(true, false, true).contains("Switch Location on")
+                        && Weather.noPlace(true, false, false).contains("Switch Location on") && Weather.noPlace(true, true, false).contains("Open Hodegos once")
+                        && Weather.noPlace(false, true, true).contains("not allowed"),
+                "weather with no place: \"Switch Location on\" only when it is off");
+        String once = Weather.noPlace(true, true, false);
+        check(Weather.noPlace(true, true, true).equals(Weather.noPlaceOnOpen(once, true, true)) && Weather.noPlace(true, false, true).equals(Weather.noPlaceOnOpen(once, true, false))
+                        && Weather.noPlace(false, true, true).equals(Weather.noPlaceOnOpen(once, false, true))
+                        && Weather.noPlace(true, true, true).equals(Weather.noPlaceOnOpen(Weather.noPlace(true, false, true), true, true)),
+                "\"Open Hodegos once\" goes when Hodegos is open and there is still no place: it then says what is wrong");
+        check(Weather.noPlaceOnOpen("", true, true) == null && Weather.noPlaceOnOpen("Could not reach the weather service. Check your internet.", true, true) == null
+                        && Weather.noPlaceOnOpen(Weather.noPlace(true, true, true), true, true) == null,
+                "... and no other failure is replaced, nor the same text written again");
         String url = Weather.forecastUrl(40.251234, -90.754321);
         check(url.equals("https://api.open-meteo.com/v1/forecast?latitude=40.25&longitude=-90.75&current=temperature_2m,weather_code&hourly=temperature_2m,weather_code&forecast_hours=6&timezone=auto")
                 && Weather.geocodeUrl(" S\u00E3o Paulo ").endsWith("&name=S%C3%A3o+Paulo"), "requests: coordinates rounded to 2 decimals (about 1 km), place names URL-encoded");
@@ -351,6 +464,115 @@ final class FaceTests {
         check(longPlace.getBytes(StandardCharsets.UTF_8).length == 31 && multi.isEmpty() && accented.equals("Sao Jose do Rio Preto, Sao Paul")
                 && Weather.show(-0.2, true).equals("32\u00B0F") && Weather.show(-0.2, false).equals("0\u00B0C"),
                 "place name sent as plain ASCII, cut to 31 bytes (a name with no ASCII form is left out); temperatures shown in the dash's unit");
+    }
+
+    /** What the user is told, and whether a queued design is kept, when the dash refuses a file after it took BEGIN. */
+    static void refusals() throws Exception {
+        List<String> log = new ArrayList<>();
+        Object[] c = SelfTest.cleanDash(log);
+        FakeDash fd = (FakeDash) c[0];
+        Dash dash = (Dash) c[1];
+        List<FileTransfer.XFile> files = List.of(FileTransfer.XFile.byMd5("png", SelfTest.fakeImage("x", 3000)));
+        String[] want = {"NO_MEMORY", "MOVING", "CORRUPT"};
+        for (int i = 0; i < 3; i++) {
+            fd.refuseFile = i == 0 ? 1 : i == 1 ? 25 : 0;
+            fd.refuseFileEnd = i == 2 ? 24 : 0;
+            String got = "taken";
+            try { new FileTransfer(dash).uploadPackage(Proto.LOC_CLOCK, Hex.md5(want[i].getBytes()), files, null); }
+            catch (FileTransfer.Refused e) { got = Proto.statusName(e.status); }
+            catch (java.io.IOException e) { got = "dropped: " + e.getMessage(); }
+            check(got.equals(want[i]), "a file refused at its " + (i == 2 ? "end" : "start") + " with " + want[i] + " is told apart from a dropped connection (" + got + ")");
+        }
+        check(DashAnswer.words("NO_MEMORY", "clock").contains("no room") && !DashAnswer.passing("NO_MEMORY") && DashAnswer.words("MOVING", "clock").contains("moving")
+                        && DashAnswer.passing("MOVING") && !DashAnswer.passing("CORRUPT") && !DashAnswer.passing("DONE:CORRUPT") && DashAnswer.passing("DONE:BUSY") && DashAnswer.passing(null),
+                "no room or a bad file: the queued design is given up with the reason; the scooter moving or a busy dash: it stays queued");
+        dash.close();
+        fd.stop();
+
+        QueueRetry q = new QueueRetry();
+        check(q.afterRun(false, "a", "a", true) == 30_000 && q.afterRun(false, "b", "b", true) == -1, "a queued design the dash cannot take just now is tried again after 30 s; one timer for all of them");
+        q.fired();
+        long second = q.afterRun(false, "a", "a", true);
+        q.fired();
+        long third = q.afterRun(false, "a", "a", true);
+        q.fired();
+        check(second == 120_000 && third == 300_000 && q.afterRun(false, "a", "a", true) == 300_000, "... then after 2 min and every 5 min, not in a loop");
+        q.fired();
+        check(q.afterRun(false, "a", "a", false) == -1 && q.afterRun(false, "a", null, true) == -1 && q.afterRun(true, "a", null, true) == -1,
+                "... not while the link is down or busy (its end sends the queue) and not when nothing is queued any more");
+        check(q.afterRun(false, "a", "b", true) == 0 && q.afterRun(true, "a", "b", true) == 0 && q.afterRun(false, "a", "b", false) == -1, "another design queued meanwhile goes out at once");
+        check(q.afterRun(false, "a", "a", true) == 30_000, "... and one that went out starts the waiting times over");
+        check(QueueRetry.settled(null, "c", null) && QueueRetry.settled("c", "c", null) && QueueRetry.settled("b", "c", "b") && !QueueRetry.settled("d", "c", "b") && !QueueRetry.settled("b", "c", null),
+                "a design sent by hand also ends the wait of one queued before it; one queued while it was on its way still goes");
+    }
+
+    /** What the design screens decide without Android: the unit, the decorations, room for the forecast, how far a photo is reduced. */
+    static void editing() {
+        String keep = ThemeSpec.defaultUnit;
+        ThemeSpec.defaultUnit = "mph";
+        ThemeSpec guessed = Designs.make(ThemeSpec.SPEEDOMETER, "dusk", Designs.ACCENTS[0]), own = guessed.copy(), clock = Designs.make(ThemeSpec.CLOCK, "dusk", Designs.ACCENTS[0]);
+        own.id = "u1";
+        ThemeSpec.defaultUnit = "km/h";
+        check(Designs.adoptUnit(guessed) && guessed.unit.equals("km/h") && !Designs.adoptUnit(guessed) && !Designs.adoptUnit(own) && own.unit.equals("mph") && !Designs.adoptUnit(clock)
+                && !Designs.adoptUnit(null), "a built-in speedometer made with a guessed unit gets the dash's; the user's own designs keep theirs");
+        ThemeSpec.defaultUnit = keep;
+
+        ThemeSpec hands = Designs.make(ThemeSpec.CLOCK, "analog", Designs.ACCENTS[0]), digits = Designs.make(ThemeSpec.CLOCK, "classic", Designs.ACCENTS[0]);
+        check(List.of(hands.decos()).contains("dial") && hands.decoShown().equals("dial") && !List.of(digits.decos()).contains("dial") && digits.decoShown().equals("ticks")
+                && digits.deco.equals("dial"), "the dial is offered only with clock hands; elsewhere a stored one shows as ticks and stays stored");
+
+        ThemeSpec w = Designs.blank(ThemeSpec.WEATHER);
+        w.switchElement(ThemeSpec.PLACE, true);
+        boolean still = w.el(ThemeSpec.CONDITION).y == 374 && w.el(ThemeSpec.PLACE).y == 420;
+        w.switchElement(ThemeSpec.FORECAST, true);
+        boolean apart = apart(w);
+        w.normalize();
+        ThemeSpec v = Designs.blank(ThemeSpec.WEATHER);     // the other order, the words last
+        v.switchElement(ThemeSpec.CONDITION, false);
+        v.switchElement(ThemeSpec.FORECAST, true);
+        v.switchElement(ThemeSpec.PLACE, true);
+        v.switchElement(ThemeSpec.CONDITION, true);
+        check(still && apart && apart(w) && apart(v), "weather: the condition and the place name move out of the way of the forecast row (y "
+                + w.el(ThemeSpec.CONDITION).y + " and " + w.el(ThemeSpec.PLACE).y + "), whatever is switched on last");
+        ThemeSpec big = Designs.blank(ThemeSpec.WEATHER);
+        big.el(ThemeSpec.CONDITION).size = 44;
+        big.switchElement(ThemeSpec.FORECAST, true);
+        check(big.el(ThemeSpec.CONDITION).y == 374 && big.el(ThemeSpec.CONDITION).x == 240, "... words too large for any free place stay where they are");
+
+        ThemeSpec placed = Designs.blank(ThemeSpec.WEATHER);
+        placed.el(ThemeSpec.FORECAST).show = true;
+        placed.el(ThemeSpec.CONDITION).y = 325;
+        placed.switchElement(ThemeSpec.TEMP, false);
+        placed.switchElement(ThemeSpec.TEMP, true);
+        placed.switchElement(ThemeSpec.PLACE, true);
+        check(placed.el(ThemeSpec.CONDITION).y == 325, "... switching something else on leaves the condition where the user put it");
+
+        ThemeSpec glow = Designs.make(ThemeSpec.CLOCK, "midnight", Designs.ACCENTS[0]);
+        String plain = glow.bgMode;
+        glow.bgMode = ThemeSpec.BG_PHOTO;
+        ThemeSpec mine = glow.copy();
+        mine.id = "u2";
+        mine.bgMode = ThemeSpec.BG_PHOTO;
+        boolean kept = Designs.backgroundUnder(mine, ThemeSpec.BG_LINEAR).equals(ThemeSpec.BG_LINEAR);
+        mine.bgMode = ThemeSpec.BG_SOLID;
+        check(!plain.equals(ThemeSpec.BG_SOLID) && Designs.backgroundUnder(glow, ThemeSpec.BG_SOLID).equals(plain) && kept
+                && Designs.backgroundUnder(mine, ThemeSpec.BG_LINEAR).equals(ThemeSpec.BG_SOLID),
+                "under a photo: a built-in design's own background, the kept one of the user's design, and the one chosen last without a photo");
+
+        check(PhotoSize.sample(4000, 3000, 2048, false) == 2 && PhotoSize.sample(480, 480, 2048, false) == 1 && PhotoSize.sample(12000, 2000, 2048, false) == 4
+                        && PhotoSize.sample(1080, 12000, 2048, false) == 4 && PhotoSize.sample(12000, 2000, 1024, true) == 16 && PhotoSize.sample(12000, 9000, 2048, false) == 8,
+                "photos: a panorama keeps enough rows for the dash's screen, no side over 4096; after running out of memory only the longer side counts");
+    }
+
+    /** No two parts of a weather face lie on each other. */
+    private static boolean apart(ThemeSpec s) {
+        List<String> keys = new ArrayList<>(s.elems.keySet());
+        for (String a : keys) for (String b : keys) {
+            if (a.compareTo(b) >= 0 || !s.shows(a) || !s.shows(b)) continue;
+            int[] m = ThemeSpec.halfExtent(a, s.el(a).size, s.unit), n = ThemeSpec.halfExtent(b, s.el(b).size, s.unit);
+            if (Math.abs(s.el(a).x - s.el(b).x) < m[0] + n[0] && Math.abs(s.el(a).y - s.el(b).y) < m[1] + n[1]) return false;
+        }
+        return true;
     }
 
     static void gate() throws Exception {

@@ -48,7 +48,7 @@ final class TileStore {
     static final int MIN_ROAD_ZOOM = 11;
     /** Below this zoom nothing is drawn (a continent of main roads is one smear). */
     static final int MIN_ZOOM = 6;
-    private static final int MEMORY_TILES = 20, MAX_CELLS = 1600;
+    private static final int MAX_CELLS = 1600;
     private static final int GROUND = 0xFF1B2638;
     // by road class: motorway, trunk, primary, secondary, tertiary, street, service, link
     private static final int[] FILL = {0xFFD9A441, 0xFFCF9A45, 0xFFB9A06A, 0xFF8E9BB3, 0xFF74829C, 0xFF56637C, 0xFF465168, 0xFF74829C};
@@ -84,7 +84,7 @@ final class TileStore {
     private final File overviewDir;
     private final int px;
     private final float scale;
-    private final LruCache<String, Bitmap> memory = new LruCache<>(MEMORY_TILES);
+    private final LruCache<String, Bitmap> memory = new LruCache<>(Tiles.KEEP);
     private final ExecutorService draw = Executors.newSingleThreadExecutor(r -> {
         Thread t = new Thread(r, "hodegos-map-draw");
         t.setDaemon(true);
@@ -98,17 +98,22 @@ final class TileStore {
      */
     private final ConcurrentHashMap<String, Long> none = new ConcurrentHashMap<>();
     private static final long NONE_MS = 15_000;
+    /** The names files the pictures were drawn from ({@link NamePacks#listing}); null before the first look. Drawing thread only. */
+    private String drawnFrom;
+    /** When the files were last looked at. UI thread only. */
+    private long lookedAt;
     private volatile Set<String> wanted = Collections.emptySet();
     private volatile boolean closed, tooWide, noMap;
 
     TileStore(Context c, Listener listener) {
         this.listener = listener;
         packs = new NamePacks(RoutingFiles.segmentDir(c.getApplicationContext()));
-        overviewDir = new File(c.getApplicationContext().getCacheDir(), "overview");
+        overviewDir = RoutingFiles.overviewDir(c);
         float dp = c.getResources().getDisplayMetrics().density;
         scale = Math.max(1f, Math.min(2.5f, dp * 0.75f));       // as MapView sizes its tiles
         px = Math.round(256 * scale);
         clear(c);
+        lookAtFiles();
     }
 
     private static String key(int z, int x, int y) { return Tiles.fileName(z, x, y); }
@@ -126,8 +131,35 @@ final class TileStore {
     /** The tiles the view shows right now: anything else still waiting to be drawn is dropped. */
     void setWanted(Set<String> keys) {
         wanted = keys;
+        memory.resize(Tiles.keep(keys.size()));
         tooWide = false;
         noMap = false;
+    }
+
+    /** The screen is shown again, perhaps with a map downloaded meanwhile: places without a picture are looked at at once. */
+    void lookAgain() {
+        none.clear();
+        lookAtFiles();
+    }
+
+    /**
+     * When a map came, was renewed or went since the last look, every picture is drawn again: one that crosses the
+     * border of two maps was drawn with only the one that was there. On the drawing thread, so never in the middle of a picture.
+     */
+    private void lookAtFiles() {
+        lookedAt = android.os.SystemClock.elapsedRealtime();
+        try {
+            draw.execute(() -> {
+                String now = packs.listing(), before = drawnFrom;
+                drawnFrom = now;
+                if (before == null || before.equals(now) || closed) return;
+                memory.evictAll();
+                none.clear();
+                listener.onTile();
+            });
+        } catch (RejectedExecutionException e) {
+            // the screen is gone
+        }
     }
 
     static String wantedKey(int z, int x, int y) { return key(z, x, y); }
@@ -137,6 +169,7 @@ final class TileStore {
 
     /** The tile if it is in memory; else null, and it is drawn in the background. UI thread. */
     Bitmap get(int z, int x, int y) {
+        if (!closed && android.os.SystemClock.elapsedRealtime() - lookedAt >= NONE_MS) lookAtFiles();
         final String k = key(z, x, y);
         Bitmap b = memory.get(k);
         if (b != null || closed || !Tiles.valid(z, x, y)) return b;
@@ -182,8 +215,16 @@ final class TileStore {
     private static final class Label {
         Path path;
         String text;
-        float length;
+        float offset;
         int kind;
+        /** Points along the text, and a number made of the road's two ends (the same in every tile). */
+        float[] along;
+        int road;
+        /** The two directions of a divided road have the same name side by side: it is written on one of them. */
+        boolean twin(List<Label> all, float height) {
+            for (Label o : all) if (o != this && o.road < road && o.text.equals(text) && dev.hodegos.geo.LabelLine.touch(o.along, along, height)) return true;
+            return false;
+        }
     }
 
     /** The picture of a tile in a wide view: the main roads of the overviews. Null when no downloaded map covers it. */
@@ -204,8 +245,9 @@ final class TileStore {
         for (String tile : dev.hodegos.route.Rd5.tilesForBox(south, west, north, east)) {
             dev.hodegos.route.Overview o = packs.overview(tile, overviewDir);
             if (closed) return null;
+            // a map without main roads (islands, the far north) is there all the same: empty ground, not "no map"
+            if (o != null || packs.has(tile)) any = true;
             if (o == null) continue;
-            any = true;
             o.roads(south, west, north, east, maxKind, (kind, ref, lonLat, points) -> {
                 Path p = paths[kind];
                 if (p == null) p = paths[kind] = new Path();
@@ -256,8 +298,8 @@ final class TileStore {
     private Bitmap render(int z, int x, int y) {
         if (z < MIN_ROAD_ZOOM) return renderWide(z, x, y);
         final int n = Mercator.tiles(z);
-        // a little more than the tile: the width of a line that runs along its edge
-        final double pad = 12.0 / px;
+        // a little more than the tile: the width of a line that runs along its edge, and the road beside it (Label.twin)
+        final double pad = (12.0 + 13 * scale) / px;
         double north = Mercator.lat((y - pad) / n), south = Mercator.lat((y + 1 + pad) / n);
         double west = Mercator.lon((x - pad) / n), east = Mercator.lon((x + 1 + pad) / n);
         final int maxKind = z >= 15 ? Names.SERVICE : z >= 13 ? Names.STREET : z >= 12 ? Names.TERTIARY : Names.SECONDARY;
@@ -272,11 +314,11 @@ final class TileStore {
             if (kind < 0 || kind > 7) return;
             Path p = paths[kind];
             if (p == null) p = paths[kind] = new Path();
-            float fx = 0, fy = 0, lx = 0, ly = 0, len = 0;
+            float lx = 0, ly = 0, len = 0;
             for (int i = 0; i < points; i++) {
                 float px1 = (float) (Mercator.x(lonLat[2 * i]) * worldPx - (double) x * px);
                 float py1 = (float) (Mercator.y(lonLat[2 * i + 1]) * worldPx - (double) y * px);
-                if (i == 0) { p.moveTo(px1, py1); fx = px1; fy = py1; }
+                if (i == 0) p.moveTo(px1, py1);
                 else { p.lineTo(px1, py1); len += (float) Math.hypot(px1 - lx, py1 - ly); }
                 lx = px1;
                 ly = py1;
@@ -291,33 +333,25 @@ final class TileStore {
             if (t.length() > 28) t = t.substring(0, 27) + "\u2026";
             float tw = text.measureText(t);
             if (tw * 1.25f > len) return;
+            // where the name reads upright, whichever way the road was drawn; null = nowhere on it
+            float[] xy = new float[2 * points];
+            for (int i = 0; i < points; i++) {
+                xy[2 * i] = (float) (Mercator.x(lonLat[2 * i]) * worldPx - (double) x * px);
+                xy[2 * i + 1] = (float) (Mercator.y(lonLat[2 * i + 1]) * worldPx - (double) y * px);
+            }
+            dev.hodegos.geo.LabelLine at = dev.hodegos.geo.LabelLine.place(xy, points, tw);
+            if (at == null) return;
             Label l = new Label();
             l.text = t;
-            l.length = len;
+            l.offset = at.offset;
             l.kind = kind;
+            l.along = dev.hodegos.geo.LabelLine.along(xy, points, at, tw, 6 * scale);
+            l.road = java.util.Arrays.hashCode(new long[] {Math.round(lonLat[0] * 1e6), Math.round(lonLat[1] * 1e6),
+                    Math.round(lonLat[2 * points - 2] * 1e6), Math.round(lonLat[2 * points - 1] * 1e6)});
             l.path = new Path();
-            // the text reads from left to right, whichever way the road was drawn: what counts is the stretch in
-            // the middle where the text sits, not the two ends (a bend can turn the road around)
-            float from = (len - tw) / 2f, to = (len + tw) / 2f, run = 0, ax = fx, bx = lx, ay = fy, by = ly, qx = 0, qy = 0;
             for (int i = 0; i < points; i++) {
-                float px1 = (float) (Mercator.x(lonLat[2 * i]) * worldPx - (double) x * px);
-                float py1 = (float) (Mercator.y(lonLat[2 * i + 1]) * worldPx - (double) y * px);
-                if (i > 0) {
-                    float seg = (float) Math.hypot(px1 - qx, py1 - qy);
-                    if (seg > 0 && run <= from && run + seg >= from) { ax = qx + (px1 - qx) * (from - run) / seg; ay = qy + (py1 - qy) * (from - run) / seg; }
-                    if (seg > 0 && run <= to && run + seg >= to) { bx = qx + (px1 - qx) * (to - run) / seg; by = qy + (py1 - qy) * (to - run) / seg; }
-                    run += seg;
-                }
-                qx = px1;
-                qy = py1;
-            }
-            // a road that runs up the screen reads from the bottom up, always the same way
-            boolean flip = Math.abs(bx - ax) < 0.25f * Math.abs(by - ay) ? by > ay : bx < ax;
-            for (int i = 0; i < points; i++) {
-                int k = flip ? points - 1 - i : i;
-                float px1 = (float) (Mercator.x(lonLat[2 * k]) * worldPx - (double) x * px);
-                float py1 = (float) (Mercator.y(lonLat[2 * k + 1]) * worldPx - (double) y * px);
-                if (i == 0) l.path.moveTo(px1, py1); else l.path.lineTo(px1, py1);
+                int k = at.backwards ? points - 1 - i : i;
+                if (i == 0) l.path.moveTo(xy[2 * k], xy[2 * k + 1]); else l.path.lineTo(xy[2 * k], xy[2 * k + 1]);
             }
             labels.add(l);
         });
@@ -345,7 +379,8 @@ final class TileStore {
         halo.setColor(GROUND);
         text.setColor(0xFFE3E8F1);
         for (Label l : labels) {
-            float h = (l.length - text.measureText(l.text)) / 2f, v = text.getTextSize() * 0.35f;
+            if (l.twin(labels, 15f * scale)) continue;
+            float h = l.offset, v = text.getTextSize() * 0.35f;
             c.drawTextOnPath(l.text, l.path, h, v, halo);
             c.drawTextOnPath(l.text, l.path, h, v, text);
         }

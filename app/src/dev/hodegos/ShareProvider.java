@@ -8,6 +8,7 @@ import android.database.MatrixCursor;
 import android.net.Uri;
 import android.os.ParcelFileDescriptor;
 import android.provider.OpenableColumns;
+import dev.hodegos.theme.DesignArchive;
 import java.io.File;
 import java.io.FileNotFoundException;
 
@@ -76,7 +77,7 @@ public final class ShareProvider extends ContentProvider {
         return c;
     }
 
-    @Override public String getType(Uri uri) { return isReport(uri.getLastPathSegment()) ? "text/plain" : "application/zip"; }
+    @Override public String getType(Uri uri) { return isReport(uri.getLastPathSegment()) ? "text/plain" : DesignArchive.MIME; }
 
     @Override public Uri insert(Uri uri, ContentValues v) { throw new UnsupportedOperationException(); }
 

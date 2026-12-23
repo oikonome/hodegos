@@ -2,6 +2,7 @@ package dev.hodegos;
 
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.location.Location;
@@ -42,6 +43,7 @@ public class FindActivity extends Activity implements DashService.Listener {
     private static final long UPDATE_MS = 2000;
 
     private LinearLayout root;
+    private KeepPlace place;
     private FrameLayout mapFrame;
     private Osm.MapPanel map;
     private TextView recenter;
@@ -52,6 +54,7 @@ public class FindActivity extends Activity implements DashService.Listener {
     private boolean alive, started, listening;
     private Location here;
     private LocationManager lm;
+    private BroadcastReceiver locationSwitched;
     private final LocationListener onLocation = new LocationListener() {
         // the newest position wins (ParkedSpot.live), so the screen follows the phone instead of holding on to an older, better one
         @Override public void onLocationChanged(Location l) { if (alive && l != null) { here = ParkedSpot.live(here, l); update(); } }
@@ -65,6 +68,7 @@ public class FindActivity extends Activity implements DashService.Listener {
         super.onCreate(b);
         alive = true;
         root = Ui.screen(this, "Find my scooter", true);
+        place = new KeepPlace((ViewGroup) root.getParent().getParent());
         lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
         map = Osm.map(this);
         if (map != null) map.setOnMoved(() -> { if (recenter != null) Ui.show(recenter, true); });
@@ -91,6 +95,7 @@ public class FindActivity extends Activity implements DashService.Listener {
         DashService.addListener(this);
         DashService.appInForeground(this);
         listen();
+        locationSwitched = ParkedSpot.onLocationSwitched(this, () -> { unlisten(); listen(); render(); });
         update();
     }
 
@@ -105,6 +110,7 @@ public class FindActivity extends Activity implements DashService.Listener {
     protected void onStop() {
         started = false;
         unlisten();
+        if (locationSwitched != null) { unregisterReceiver(locationSwitched); locationSwitched = null; }
         DashService.removeListener(this);
         super.onStop();
     }
@@ -125,9 +131,7 @@ public class FindActivity extends Activity implements DashService.Listener {
     private void listen() {
         if (listening || !started || lm == null || !ParkedSpot.enabled(this) || !ParkedSpot.hasPermission(this)) return;
         try {
-            Location last = ParkedSpot.lastKnown(this, lm);
-            if (last != null && Parking.usable(Math.max(0, (android.os.SystemClock.elapsedRealtimeNanos() - last.getElapsedRealtimeNanos()) / 1_000_000)))
-                here = ParkedSpot.better(here, last);
+            here = ParkedSpot.better(ParkedSpot.usable(here), ParkedSpot.usable(ParkedSpot.lastKnown(this, lm)));
             for (String prov : ParkedSpot.providers(this, lm)) {
                 try {
                     lm.requestLocationUpdates(prov, UPDATE_MS, 0f, onLocation, Looper.getMainLooper());
@@ -149,8 +153,9 @@ public class FindActivity extends Activity implements DashService.Listener {
     // ---------------------------------------------------------------- the page
 
     /** Build the page for the current state: feature off (the offer), or on (warnings, texts, buttons). */
-    private void render() {
-        if (!alive) return;
+    private void render() { if (alive) place.keep(this::build); }
+
+    private void build() {
         root.removeAllViews();
         if (mapFrame.getParent() != null) ((ViewGroup) mapFrame.getParent()).removeView(mapFrame);
         headline = detail = missedLine = null;
@@ -175,7 +180,8 @@ public class FindActivity extends Activity implements DashService.Listener {
                 warn("Location is not allowed, so no spot is saved." + (blocked ? "\n" + Perms.blockedText("Location") : ""),
                         blocked ? "Open the phone's settings" : "Allow location", v -> askLocation());
             } else if (!fine) {
-                warn(ParkedSpot.approxNote(this), Perms.anyBlocked(this, ParkedSpot.permissions()) ? "Open the phone's settings" : "Allow precise location",
+                boolean blocked = Perms.anyBlocked(this, ParkedSpot.permissions());
+                warn(ParkedSpot.approxNote(this) + (blocked ? "\n" + Perms.blockedLocationText(this) : ""), blocked ? "Open the phone's settings" : "Allow precise location",
                         v -> askLocation());
             }
             if (perm && !locOn) warn("Location is switched off, so no spot is saved.",
@@ -193,6 +199,7 @@ public class FindActivity extends Activity implements DashService.Listener {
 
         root.addView(Ui.primary(this, "Blink the lights", v -> blink()), Ui.block(this, 14));
         blinkState = Ui.text(this, blinkText, Ui.T_SMALL, Ui.ACCENT_HI, false);
+        blinkState.setAccessibilityLiveRegion(android.view.View.ACCESSIBILITY_LIVE_REGION_POLITE);
         root.addView(blinkState, Ui.block(this, 4));
         Ui.show(blinkState, !blinkText.isEmpty());
         root.addView(Ui.small(this, "For 10 seconds. Works only with the key off."));
@@ -230,7 +237,7 @@ public class FindActivity extends Activity implements DashService.Listener {
         if (!alive || headline == null || detail == null) return;
         ParkedSpot.Spot spot = ParkedSpot.get(this);
         boolean miles = Config.dashMiles(this), perm = ParkedSpot.hasPermission(this);
-        if (!perm) here = null;
+        here = perm ? ParkedSpot.usable(here) : null;      // not where the phone was when this screen was last open
         if (map != null) {
             map.setMiles(miles);
             if (spot != null) map.setPin(spot.lat, spot.lon, spot.rough ? 0 : spot.accuracy); else map.clearPin();     // no accuracy circle around a rough spot
@@ -242,7 +249,7 @@ public class FindActivity extends Activity implements DashService.Listener {
         String missed = ParkedSpot.missedNote(this);
         if (spot == null) {
             head = "No parked spot saved yet";
-            more = "Saved when you switch the key off.";
+            more = "Saved when you turn the key off or the dash disconnects.";
         } else {
             if (here != null) head = Geo.describe(here.getLatitude(), here.getLongitude(), spot.lat, spot.lon, miles);
             else head = !perm ? "Parked spot saved" : Perms.locationOn(this) ? "Looking for your position\u2026" : "Parked spot saved";
@@ -296,13 +303,18 @@ public class FindActivity extends Activity implements DashService.Listener {
         runOnUiThread(() -> {
             if (!alive) return;
             blinkText = msg == null ? "" : msg;
-            if (blinkState != null) { blinkState.setText(blinkText); Ui.show(blinkState, !blinkText.isEmpty()); }
+            if (blinkState != null) Ui.say(blinkState, blinkText);
         });
     }
 
     private void blink() {
         DashService s = DashService.get();
-        if (s == null || !s.isConnected()) { say(DashService.NOT_CONNECTED_FIND); return; }
+        if (s == null || !s.isConnected()) {
+            String why = dev.hodegos.proto.Policy.blinkBlocked(Config.lastDash(this) != null, s == null && Config.userQuit(this),
+                    Boolean.FALSE.equals(DashService.bluetoothOn(this)), Config.userDisconnected(this));
+            say(why.isEmpty() ? DashService.NOT_CONNECTED_FIND : why);
+            return;
+        }
         say("Asking the dash\u2026");
         s.findScooter(this::say);
     }
@@ -321,10 +333,12 @@ public class FindActivity extends Activity implements DashService.Listener {
     }
 
     private void setHere() {
-        final Location l = here;
-        if (l == null) return;
         Runnable set = () -> {
-            ParkedSpot.set(this, l.getLatitude(), l.getLongitude(), l.hasAccuracy() ? l.getAccuracy() : 0, System.currentTimeMillis(), false);
+            update();                                   // the question may have stood open for a while
+            Location l = here;
+            if (l == null) return;
+            // a position from before the phone got here is a stand-in, as at key off: no accuracy is claimed for it
+            ParkedSpot.set(this, l.getLatitude(), l.getLongitude(), l.hasAccuracy() ? l.getAccuracy() : 0, System.currentTimeMillis(), Parking.rough(ParkedSpot.ageMs(l)));
             if (map != null) map.fit();
             Ui.show(recenter, false);
             update();

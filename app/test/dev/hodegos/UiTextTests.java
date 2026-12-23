@@ -1,5 +1,6 @@
 package dev.hodegos;
 
+import dev.hodegos.proto.Policy;
 import dev.hodegos.route.Downloads;
 import dev.hodegos.route.Places;
 
@@ -36,6 +37,14 @@ final class UiTextTests {
         p.addRecent("", 40.2503, -90.7501);
         check(p.recent().size() == 1 && p.recent().get(0).name.isEmpty() && Places.coordinates(40.2503, -90.7501).equals("40.2503, -90.7501"),
                 "a place from another app is kept in Recent without its label: shown as 40.2503, -90.7501");
+
+        // ---- the lights cannot blink, notification access cannot be given
+        check(Policy.blinkBlocked(false, true, true, true).startsWith("No dash paired") && Policy.blinkBlocked(true, true, true, true).startsWith("Hodegos is stopped")
+                        && Policy.blinkBlocked(true, false, true, true).startsWith("Bluetooth is off") && Policy.blinkBlocked(true, false, false, true).startsWith("Disconnected")
+                        && Policy.blinkBlocked(true, false, false, false).isEmpty(),
+                "blink the lights: with no dash, after Quit, with Bluetooth off or after Disconnect it says so, not \"try soon after key off\"");
+        check(!Policy.notificationAccessPossible(29, true) && Policy.notificationAccessPossible(29, false) && Policy.notificationAccessPossible(30, true),
+                "notification access: not possible on a low-memory phone with Android 10 or older, else it is asked for");
 
         // ---- offline maps wording
         check(Downloads.summary(3, 61_000_000).equals("61 MB to download") && Downloads.summary(1, 1_800_000_000L).equals("1.8 GB to download")

@@ -24,9 +24,12 @@ public final class NavState {
     public int maneuver;
     /**
      * For a roundabout: the exit to take, counted from the entry (1 = first exit), 0 = unknown. Negative for a
-     * roundabout driven clockwise (left-hand traffic): -2 = second exit.
+     * roundabout driven clockwise (left-hand traffic): -2 = second exit. For a U-turn: negative where traffic
+     * keeps left (one turns round to the right there), else 0.
      */
     public int roundaboutExit;
+    /** Traffic keeps left here; null = not known (a message, "Rerouting"): the dash is then told what it was told last. */
+    public Boolean leftHand;
     /** Arrival time, remaining time and remaining distance as display text; any may be null. */
     public String eta, remainingTime, remainingDistance;
 

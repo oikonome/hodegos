@@ -117,8 +117,14 @@ final class FakeDash {
      * more, not even acknowledgements (mute).
      */
     volatile boolean quietPollsWhileTaskOpen, ignorePolls, mute;
+    /** PHONE_STATE is counted and not answered. */
+    volatile boolean ignoreClock;
     volatile int chunkDelayMs;
     volatile int pollsAnswered, pollsIgnored;
+    /** A link that stands still: nothing the app writes is read, and nothing is lost; all of it arrives once this is false again. */
+    volatile boolean stalled;
+    /** Statuses the dash answers a file's start / its end with, although it took BEGIN (0: it takes files). */
+    volatile int refuseFile, refuseFileEnd;
     /** Navigation fileIds the dash answers FILE_ACTION UPDATE for with EXIST (it takes no data for them), and how often it did. */
     final Set<Integer> existNavIds = java.util.concurrent.ConcurrentHashMap.newKeySet();
     volatile int navExistAnswers;
@@ -178,6 +184,7 @@ final class FakeDash {
             while (running) {
                 int n = fromApp.in.read(buf, 0, 1 + rnd.nextInt(buf.length - 1));
                 if (n < 0) return;
+                while (stalled && running) try { Thread.sleep(5); } catch (InterruptedException e) { return; }
                 for (Frame f : parser.feed(buf, 0, n)) onFrame(f);
             }
         } catch (IOException e) {
@@ -303,6 +310,7 @@ final class FakeDash {
             }
             case Proto.PHONE_STATE:
                 phoneState++;
+                if (ignoreClock) break;
                 if (d.length != 12) problems.add("PHONE_STATE length " + d.length);
                 out.add(reply(c, 0, null));
                 if (c5Sent == 0) { c5Sent++; out.add(Proto.cmd(Proto.EVT_TIME_WANTED, Proto.READ, null)); }
@@ -344,6 +352,7 @@ final class FakeDash {
                 navUpdateData.add(d);
                 navUpdateAt.add(System.currentTimeMillis());
                 if (d.length != 42) problems.add("NAV_UPDATE length " + d.length);
+                if (idleTaskDropMs == 0 && tasks.values().stream().noneMatch(t -> (Integer) t[0] == Proto.LOC_NAVIGATION)) problems.add("NAV_UPDATE without an open navigation task");
                 break;
             case Proto.FILE_OFFER: {
                 int task = Hex.u16(d, 0), loc = Hex.u16(d, 4), attr = d[10];
@@ -386,8 +395,15 @@ final class FakeDash {
                 boolean navIdent = true;
                 for (int i = 2; i < 16; i++) if (ident[i] != 0) navIdent = false;
                 lastTraffic.put(task, now);
+                // noted as a problem; the answer stays the same
+                if (idleTaskDropMs == 0 && op == Proto.OP_UPDATE && !tasks.containsKey(task)) problems.add("file for task " + task + ", which is not open");
                 if (idleTaskDropMs > 0 && op == Proto.OP_UPDATE && !tasks.containsKey(task)) {
                     status = Proto.ST_INVALID_STATE;
+                } else if (op == Proto.OP_UPDATE && refuseFile != 0) {
+                    status = refuseFile;
+                } else if (op == Proto.OP_UPDATE_END && refuseFileEnd != 0) {
+                    status = refuseFileEnd;
+                    files.remove(key);
                 } else if (op == Proto.OP_UPDATE && navIdent && existNavIds.contains(Hex.u16(ident, 0))) {
                     status = Proto.ST_EXIST;
                     navExistAnswers++;

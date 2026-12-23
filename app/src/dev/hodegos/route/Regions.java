@@ -90,6 +90,31 @@ public final class Regions {
         return r;
     }
 
+    /**
+     * This catalogue as far as the app can deliver it: without the countries and states that have none of their
+     * tiles in "shipped" (or under a tenth, by size: a strip along a neighbour's border), with sizes that count only those tiles, and with "Entire world" only when no country is
+     * left out. A tile that is not shipped still exists. The catalogue as it is when "shipped" is empty or null.
+     */
+    public Regions offered(Set<String> shipped) {
+        if (shipped == null || shipped.isEmpty()) return this;
+        List<Region> list = new ArrayList<>();
+        Regions r = new Regions(listed, list);
+        for (Map.Entry<String, Long> e : sizes.entrySet()) r.sizes.put(e.getKey(), shipped.contains(e.getKey()) ? e.getValue() : 0L);
+        boolean whole = true;
+        for (Region g : all) {
+            long there = r.bytes(g.tiles);
+            if (there == 0 || there < g.bytes / 10) { whole &= !g.isCountry(); continue; }
+            Region o = new Region(g.id, g.name, g.kind, g.parent, g.tiles, there);
+            r.byId.put(o.id, o);
+            list.add(o);
+        }
+        if (world != null && whole) {
+            r.world = new Region(world.id, world.name, world.kind, null, world.tiles, r.bytes(world.tiles));
+            r.byId.put(WORLD, r.world);
+        }
+        return r;
+    }
+
     /** Every region: countries by name, each followed by its states. */
     public List<Region> all() { return all; }
 
@@ -112,16 +137,19 @@ public final class Regions {
     }
 
     /**
-     * A name for the area a tile covers, for a message like "map not downloaded: Texas": the smallest region
-     * that has the tile, a state or province before a country. Null for a tile no region has.
+     * A name for the area a tile covers, for a message like "map not downloaded: Florida": the state or province
+     * that has the tile, else the country. Null when several share it (a place in New York City must not be called
+     * Connecticut) and for a tile no region has.
      */
     public String nameFor(String tile) {
-        Region best = null;
+        Region state = null, country = null;
         for (Region r : all) {
             if (!r.tiles.contains(tile)) continue;
-            if (best == null || (!r.isCountry() && best.isCountry()) || (r.isCountry() == best.isCountry() && r.tiles.size() < best.tiles.size())) best = r;
+            if (r.isCountry() ? country != null : state != null) return null;
+            if (r.isCountry()) country = r; else state = r;
         }
-        return best == null ? null : best.name;
+        if (state != null) return country == null || country.id.equals(state.parent) ? state.name : null;
+        return country == null ? null : country.name;
     }
 
     /** True for a tile in the list (a tile of open ocean does not exist). */
@@ -154,6 +182,13 @@ public final class Regions {
         long max = 0;
         if (tiles != null) for (String t : tiles) max = Math.max(max, tileBytes(t));
         return max;
+    }
+
+    /** Some of these tiles are on offer and some are not (see {@link #offered}). */
+    public boolean partly(Collection<String> tiles) {
+        boolean some = false, not = false;
+        for (String t : tiles) if (exists(t)) { if (tileBytes(t) > 0) some = true; else not = true; }
+        return some && not;
     }
 
     /** Of these tile names, the ones that exist (for "around me": the circle may reach into the sea). */

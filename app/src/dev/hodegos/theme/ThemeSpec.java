@@ -112,6 +112,51 @@ public final class ThemeSpec {
 
     public ThemeSpec copy() { return fromMap(toMap()); }
 
+    /** The decorations this design can show: a dial is ticks plus the numbers around clock hands. */
+    public String[] decos() {
+        return CLOCK.equals(kind) && analog ? DECOS : new String[]{"none", "ring", "ticks", "arcs"};
+    }
+
+    /** What this design's decoration looks like: one of {@link #decos}. */
+    public String decoShown() { return "dial".equals(deco) && !(CLOCK.equals(kind) && analog) ? "ticks" : deco; }
+
+    /**
+     * The user switched an element on or off. The forecast row is large: words it would lie on move out of its way
+     * when they or the row are switched on, the condition to the top and the place name to the bottom edge, if there is room.
+     */
+    public void switchElement(String key, boolean on) {
+        el(key).show = on;
+        if (!on || !shows(FORECAST)) return;
+        for (String words : new String[]{CONDITION, PLACE}) {
+            if (!key.equals(FORECAST) && !key.equals(words)) continue;      // the rest stays where the user put it
+            if (!shows(words) || !overlap(words, FORECAST)) continue;
+            Elem e = el(words);
+            int x = e.x, y = e.y;
+            e.x = CENTER;
+            for (int free : words.equals(PLACE) ? new int[]{443, 55} : new int[]{55, 443}) {
+                e.y = free;
+                if (roomFor(words)) break;
+                e.y = y;
+            }
+            if (e.y == y) e.x = x;
+        }
+    }
+
+    private boolean overlap(String a, String b) {
+        Elem p = el(a), q = el(b);
+        int[] m = halfExtent(a, p.size, unit), n = halfExtent(b, q.size, unit);
+        return Math.abs(p.x - q.x) < m[0] + n[0] && Math.abs(p.y - q.y) < m[1] + n[1];
+    }
+
+    /** Is the whole element on the round screen and clear of the others (the weather picture in the middle is not asked for)? */
+    private boolean roomFor(String key) {
+        Elem e = el(key);
+        int[] h = halfExtent(key, e.size, unit);
+        if (Math.hypot(Math.abs(e.x - CENTER) + h[0], Math.abs(e.y - CENTER) + h[1]) > CENTER) return false;
+        for (String o : elems.keySet()) if (!o.equals(key) && shows(o) && overlap(key, o)) return false;
+        return true;
+    }
+
     /** Protocol location id of the screen this design is for. */
     public int location() {
         return SPEEDOMETER.equals(kind) ? 0x400 : WEATHER.equals(kind) ? 0x300 : 0x200;

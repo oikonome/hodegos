@@ -2,6 +2,7 @@ package dev.hodegos;
 
 import android.app.Activity;
 import android.content.Intent;
+import android.location.Geocoder;
 import android.os.Bundle;
 import android.util.Log;
 import dev.hodegos.route.GeoUri;
@@ -38,7 +39,7 @@ public class NavigateEntryActivity extends Activity {
                 if (Intent.ACTION_VIEW.equals(action)) h = GeoUri.handover(true, i.getDataString());
                 else if (Intent.ACTION_SEND.equals(action)) {
                     CharSequence text = i.getCharSequenceExtra(Intent.EXTRA_TEXT);
-                    h = GeoUri.handover(false, text == null ? null : text.toString());
+                    h = GeoUri.handover(false, text == null ? null : text.toString(), Geocoder.isPresent());
                 }
             } catch (RuntimeException e) {
                 h = null;

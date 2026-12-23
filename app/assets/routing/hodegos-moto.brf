@@ -9,7 +9,10 @@
 #     recup_efficiency 0.7 -> 0 and f_recup 400 -> 0 (no recuperation): a scooter with rider, not a car
 #   * turnInstructionMode 1 -> 4 (the app reads the turn hints from the engine, not from a file)
 #   * comments reworded for a motorcycle
-# The switches avoid_toll, avoid_unpaved and avoid_motorways are set by the app per request
+#   * unpaved ways: a speed a little below what a scooter rides there (car-vario: 2 to 10 km/h), and a
+#     hard avoidance only with avoid_unpaved (highway=track, path and road keep their 5 km/h)
+#   * leave_toll: with avoid_toll, toll roads are only expensive (the rider is on one and must get off it)
+# The switches avoid_toll, leave_toll, avoid_unpaved and avoid_motorways are set by the app per request
 # (RoutingContext.keyValues); their defaults here are "false".
 # Access rules are the car's (motorcar / motor_vehicle / vehicle / access): this profile does not
 # read the motorcycle=* tag, so a road closed to cars but open to motorcycles is not used.
@@ -23,6 +26,7 @@ assign validForCars        = true
 
 # Use the following switches to change behaviour
 assign avoid_toll          = false  # %avoid_toll% | Avoid paid roads | boolean
+assign leave_toll          = false  # %leave_toll% | With avoid_toll: begin on a toll road and leave it soon | boolean
 assign avoid_unpaved       = false  # %avoid_unpaved% | Avoid unpaved roads, if possible | boolean
 assign avoid_motorways     = false  # %avoid_motorways% | Avoid motorways | boolean
 
@@ -123,14 +127,19 @@ assign islinktype = highway=motorway_link|trunk_link|primary_link|secondary_link
 assign maxspeed_surface =
   switch or surface= surface=paved|asphalt|concrete 999
   switch surface=paving_stones|cobblestone|sett 30
-  switch surface=fine_gravel ( switch avoid_unpaved 3 10 )
-  switch avoid_unpaved 1 2
+  switch surface=fine_gravel ( switch avoid_unpaved 3 30 )
+  switch avoid_unpaved 1
+  switch surface=compacted 30
+  switch surface=gravel|unpaved|pebblestone|wood|metal|grass_paver 20
+  15
 
 assign maxspeed_tracktype =
   switch tracktype= 999
   switch tracktype=grade1 40
-  switch tracktype=grade2 ( switch avoid_unpaved 2 5 )
-  1
+  switch tracktype=grade2 ( switch avoid_unpaved 2 20 )
+  switch avoid_unpaved 1
+  switch tracktype=grade3 15
+  10
 
 assign maxspeed_implicit =
   switch highway=motorway                  999
@@ -241,7 +250,7 @@ assign town_penalty
 
 assign costfactor =
   if ( equal maxspeed 0 ) then 10000
-  else if is_avoided_toll_road then 10000
+  else if is_avoided_toll_road then ( if leave_toll then 10 else 10000 )
   else if is_avoided_motorway then 10
   else min 9999
   add town_penalty
@@ -310,7 +319,7 @@ assign caraccess
               motorcar=yes|permissive|designated|destination
 
 assign initialcost =
-       switch and avoid_toll barrier=toll_booth 1000000
+       switch and avoid_toll barrier=toll_booth ( switch leave_toll 20000 1000000 )
        switch caraccess
               0
               1000000

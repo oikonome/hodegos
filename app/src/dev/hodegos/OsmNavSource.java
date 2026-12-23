@@ -24,6 +24,7 @@ import dev.hodegos.route.BRouterRouter;
 import dev.hodegos.route.Fix;
 import dev.hodegos.route.Guide;
 import dev.hodegos.route.NavSession;
+import dev.hodegos.route.Preview;
 import dev.hodegos.route.Route;
 import dev.hodegos.route.RouteException;
 import dev.hodegos.route.RouteOptions;
@@ -54,11 +55,13 @@ import java.util.concurrent.RejectedExecutionException;
  * ferry, a jam), and so does leaving the app for two minutes with no dash service that keeps the
  * positions coming. Paused = no GPS listener, no wake lock, the dash's navigation screen closed; the destination and the options are kept, and
  * a notification "Navigation paused" has Resume and Stop. It goes on by itself when the dash connects, the
- * key is switched on or the scooter rides off, if it was paused less than 3 hours ago and Android
+ * key is switched on or the scooter rides off, if it was paused less than 3 hours ago and more than 300 m from its destination and Android
  * hands out positions then without "all the time" (a screen is visible, or the dash service still holds the
  * "location" type it took on while one was, which it keeps while paused), with {@link #resume}, or from the
  * notification, which opens
- * the Navigate screen. After 12 hours a paused navigation is forgotten. Quit and Stop end it, paused or not.
+ * the Navigate screen. One that still runs when the key goes on after five minutes parked at the destination is
+ * paused then, and waits for Resume. After 12 hours a paused navigation is forgotten, or sooner when Android ends the
+ * app: the dash service stays only while the pause can end by itself, and the pause is kept in memory only. Quit and Stop end it, paused or not.
  *
  * The watch cannot stand still while a navigation is active: it takes the wake lock again itself every five
  * minutes, and behind it an alarm on the elapsed-time clock wakes the phone and runs it (see {@link Policy}).
@@ -96,11 +99,11 @@ final class OsmNavSource {
     static final long ARRIVED_HOLD_MS = 8000;
     private static final long GPS_INTERVAL_MS = 1000, WATCH_MS = 10_000;
     /** A destination closer than this to the first position is "already there". */
-    static final double ALREADY_THERE_M = 30;
+    static final double ALREADY_THERE_M = Preview.THERE_M;
     /** How the last navigation ended (for the Navigate screen). */
     static final int END_STOPPED = 0, END_ARRIVED = 1, END_NO_DATA = 2, END_NO_ROUTE = 3, END_FAILED = 4, END_ALREADY_THERE = 5, END_NO_GPS = 6;
     /** Why a navigation is paused ({@link Snapshot#pauseWhy}, {@link #pauseText}). */
-    static final int PAUSE_NO_SIGNAL = 1, PAUSE_GPS_OFF = 2, PAUSE_IDLE = 3, PAUSE_NO_BACKGROUND = 4;
+    static final int PAUSE_NO_SIGNAL = 1, PAUSE_GPS_OFF = 2, PAUSE_IDLE = 3, PAUSE_NO_BACKGROUND = 4, PAUSE_SAVER = 5, PAUSE_PARKED = 6;
 
     interface Listener {
         /** Something the Navigate screen or Home shows has changed. Any thread. */
@@ -173,8 +176,16 @@ final class OsmNavSource {
     private Object token = new Object();
     /** gpsLost: no position for a minute (the phone says so); dashLost: for five (the dash says so too). */
     private boolean hasFix, gpsOff, gpsLost, dashLost, listening;
+    /** No screen and no sure service: the positions were taken off ({@link #screensGone}) until a screen is back. */
+    private boolean gpsHeld;
     private int pauseWhy;
     private long pausedAt;
+    /** Paused with the destination all but reached: only Resume takes it up again (Policy.pausedThere). */
+    private boolean pausedThere;
+    /** When the key went off with the destination all but reached (elapsed-time clock), 0 = not so ({@link #keyOff}). */
+    private long thereAt;
+    /** This run was taken up again with {@link #resume}: a first route that fails is tried again instead of ending it. */
+    private boolean resumed;
     private RouteOptions opts = RouteOptions.DEFAULT;
     private AlarmManager.OnAlarmListener watchAlarm;
     private double lat, lon, destLat, destLon, anchorLat, anchorLon;
@@ -212,6 +223,9 @@ final class OsmNavSource {
 
     /** A navigation is paused and can be taken up again with {@link #resume}. No lock. */
     boolean paused() { return paused; }
+
+    /** Paused, and it may still go on by itself when the dash connects (less than 3 hours ago, not at its destination). */
+    synchronized boolean mayAutoResume() { return Policy.mayAutoResume(paused, pausedThere, SystemClock.elapsedRealtime() - pausedAt); }
 
     /** Should the dash service hold the foreground-service type "location" for a navigation? Never throws. */
     static boolean wantsLocation(Context c) {
@@ -292,6 +306,10 @@ final class OsmNavSource {
      * null: the session uses it when it ends at the destination, and computes its own otherwise.
      */
     boolean start(Context context, double toLat, double toLon, String name, RouteOptions options, Route preview) {
+        return start(context, toLat, toLon, name, options, preview, false);
+    }
+
+    private boolean start(Context context, double toLat, double toLon, String name, RouteOptions options, Route preview, boolean again) {
         final Context c = context.getApplicationContext();
         if (!Geo.valid(toLat, toLon) || !ParkedSpot.hasFine(c)) return false;
         final int myRun;
@@ -303,6 +321,8 @@ final class OsmNavSource {
             if (active && Geo.distance(destLat, destLon, toLat, toLon) < 1) return true;
             if (active) old = endLocked(END_STOPPED, null);
             paused = false;         // a new navigation takes the place of a paused one
+            resumed = again;
+            thereAt = 0;
             opts = options == null ? RouteOptions.DEFAULT : options;
             dashLost = false;
             app = c;
@@ -313,6 +333,7 @@ final class OsmNavSource {
             gpsOff = false;
             gpsLost = false;
             listening = false;
+            gpsHeld = false;
             destLat = toLat;
             destLon = toLon;
             destName = name == null ? "" : name;
@@ -331,7 +352,10 @@ final class OsmNavSource {
         }
         // the navigation before this one: everything it held, now that the monitor is free. Its "ended" does not
         // go to the dash (a new one is active), so the dash's navigation screen stays up
-        if (old != null) release(old, false);
+        if (old != null) {
+            release(old, false);
+            synchronized (pushLock) { DashService.navNewTrip(); }       // the last state of the old one is through: what follows is the new one's
+        }
         holdWake(c);
         try { NotificationManager nm = c.getSystemService(NotificationManager.class); if (nm != null) nm.cancel(NOTIFICATION_ENDED); }
         catch (RuntimeException ignored) {}
@@ -459,7 +483,7 @@ final class OsmNavSource {
         // a route preview of the Navigate screen may be running on the one routing thread: this navigation's
         // first route must not wait behind it (nothing is active here, so the router computes nothing else)
         NavigateActivity.navigationTaking(false);
-        boolean ok = start(context, la, lo, name, o, null);
+        boolean ok = start(context, la, lo, name, o, null, true);
         if (ok) NavigateActivity.navigationTaking(true);       // the plan on that screen is not the ride
         if (ok) DashService.logLine("offline navigation: resumed");
         return ok;
@@ -467,7 +491,7 @@ final class OsmNavSource {
 
     /**
      * The dash has connected, its key was switched on, or it began to ride. A paused navigation goes on, if it
-     * was paused less than 3 hours ago and Android hands out positions right now without the "all the time"
+     * was paused less than 3 hours ago, not at its destination, and Android hands out positions right now without the "all the time"
      * permission (that is for the parked spot only); otherwise it stays paused and its
      * notification's Resume opens the screen. Any thread.
      */
@@ -477,14 +501,37 @@ final class OsmNavSource {
         main.post(() -> {
             try {
                 long since;
-                synchronized (this) { since = SystemClock.elapsedRealtime() - pausedAt; }
-                if (!Policy.autoResume(paused, since, App.screenVisible(), DashService.locationForNavigation())) return;
+                boolean there;
+                synchronized (this) { since = SystemClock.elapsedRealtime() - pausedAt; there = pausedThere; }
+                if (there || !Policy.autoResume(paused, since, App.screenVisible(), DashService.locationForNavigation())) return;
                 if (!Config.SOURCE_OSM.equals(Config.navSource(c))) return;
                 resume(c);
             } catch (RuntimeException e) {
                 Log.w(TAG, "navigation resume: " + e.getClass().getSimpleName());
             }
         });
+    }
+
+    /** The key went off, or the link dropped with it on: is the rider at the destination, without "Arrived" (a garage)? Any thread. */
+    void keyOff() {
+        synchronized (this) { thereAt = active && thereLocked() ? SystemClock.elapsedRealtime() : 0; }
+    }
+
+    /** The key is on (again). A navigation whose destination the rider has just left does not lead back there. Any thread. */
+    void keyOn() {
+        final int r;
+        synchronized (this) {
+            boolean over = active && Policy.overAtKeyOn(thereLocked(), thereAt, SystemClock.elapsedRealtime());
+            thereAt = 0;
+            if (!over) return;
+            r = run;
+        }
+        main.post(() -> pause(r, PAUSE_PARKED));
+    }
+
+    /** Call with the monitor held. */
+    private boolean thereLocked() {
+        return Policy.pausedAtDestination(session == null ? -1 : session.remainingMeters(), hasFix ? Geo.distance(lat, lon, destLat, destLon) : Double.NaN);
     }
 
     /** A paused navigation that nobody took up for 12 hours is forgotten. Any thread. */
@@ -537,7 +584,8 @@ final class OsmNavSource {
 
     /**
      * The last of the app's screens was left ({@link App}), or the dash service went away. With neither a screen nor
-     * a service that may read the position without "all the time", nothing keeps the positions coming:
+     * a service that may read the position without "all the time", the positions are taken off at once (Android would
+     * hand them out only through that permission, which is for the parked spot), and
      * after two minutes in which a screen may come back (the user may be in the
      * phone's Location settings, where this app sent them) the navigation is paused. Main thread.
      */
@@ -545,6 +593,51 @@ final class OsmNavSource {
         main.removeCallbacks(noBackground);
         if (!active || App.screenVisible() || DashService.locationForNavigation()) return;
         main.postDelayed(noBackground, Policy.NO_BACKGROUND_GRACE_MS);
+        Context c;
+        RunListener l;
+        synchronized (this) {
+            if (!active) return;
+            gpsHeld = true;
+            c = app;
+            l = listener;
+        }
+        unlisten(c, l);
+    }
+
+    private static void unlisten(Context c, RunListener l) {
+        try {
+            LocationManager lm = c == null || l == null ? null : (LocationManager) c.getSystemService(Context.LOCATION_SERVICE);
+            if (lm != null) lm.removeUpdates(l);
+        } catch (RuntimeException ignored) {}
+    }
+
+    /** A screen is visible again ({@link App}): positions that {@link #screensGone} took off are asked for again. Main thread. */
+    void screensShown() {
+        final Context c;
+        final RunListener l;
+        final Handler h;
+        final int myRun;
+        synchronized (this) {
+            if (!active || !gpsHeld) return;
+            gpsHeld = false;
+            c = app;
+            l = listener;
+            h = gps;
+            myRun = run;
+        }
+        boolean on;
+        try {
+            LocationManager lm = (LocationManager) c.getSystemService(Context.LOCATION_SERVICE);
+            on = lm.isProviderEnabled(LocationManager.GPS_PROVIDER);
+            lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, GPS_INTERVAL_MS, 0f, l, h.getLooper());
+        } catch (RuntimeException e) {      // the permission went away, or the phone has no GPS
+            end(myRun, END_NO_GPS, null, true);
+            return;
+        }
+        boolean still;
+        synchronized (this) { still = active && run == myRun; }
+        if (still) gpsSwitched(myRun, !on);     // Location may have been switched while nobody listened
+        else unlisten(c, l);
     }
 
     /** Pause: everything a running navigation holds is let go of, the destination and the options stay. */
@@ -552,6 +645,7 @@ final class OsmNavSource {
         Ended e;
         synchronized (this) {
             if (!active || run != myRun) return;
+            pausedThere = why == PAUSE_PARKED || Policy.pausedThere(thereLocked(), thereAt, SystemClock.elapsedRealtime());
             e = endLocked(END_STOPPED, null);
             e.paused = true;
             e.why = why;
@@ -705,7 +799,9 @@ final class OsmNavSource {
             case PAUSE_NO_SIGNAL: return "no position for too long";
             case PAUSE_GPS_OFF: return "Location switched off";
             case PAUSE_IDLE: return "no movement for too long";
-            default: return "no screen and no dash service";
+            case PAUSE_SAVER: return "no position for too long (Battery Saver)";
+            case PAUSE_PARKED: return "key on after parking at the destination";
+            default: return "no screen and no dash service that may read the position";
         }
     }
 
@@ -719,10 +815,12 @@ final class OsmNavSource {
             case END_NO_ROUTE: return "No route to this place.";
             case END_FAILED: return "No route computed. Try again.";
             case END_ALREADY_THERE: return "You are already there.";
-            case END_NO_GPS: return "No GPS. Switch Location on.";
+            case END_NO_GPS: return "This phone gives no GPS position.";
             default: return "";
         }
     }
+
+    static final String SAVER = "Battery Saver stops GPS when the screen is off.";
 
     /** Why a navigation is paused, in a few words (under "Navigation paused"). */
     static String pauseText(int why) {
@@ -731,6 +829,8 @@ final class OsmNavSource {
             case PAUSE_GPS_OFF: return "Location is off.";
             case PAUSE_IDLE: return "Not moving.";
             case PAUSE_NO_BACKGROUND: return "Screen closed.";
+            case PAUSE_SAVER: return SAVER;
+            case PAUSE_PARKED: return "Parked near the destination.";
             default: return "";
         }
     }
@@ -811,7 +911,7 @@ final class OsmNavSource {
         @Override public void onProviderDisabled(String p) { gpsSwitched(myRun, true); }
     }
 
-    /** GPS thread: Location was switched off or on in the phone's settings. */
+    /** GPS thread (or main, {@link #screensShown}): Location was switched off or on in the phone's settings. */
     private void gpsSwitched(int myRun, boolean off) {
         Context c;
         synchronized (this) {
@@ -864,7 +964,7 @@ final class OsmNavSource {
             DashService svc = DashService.get();
             boolean linked = svc != null && svc.isConnected();
             int w = Policy.gpsWatch(sinceFix, arrived, linked);
-            if (w == Policy.GPS_PAUSE) { pause(myRun, off ? PAUSE_GPS_OFF : PAUSE_NO_SIGNAL); return; }
+            if (w == Policy.GPS_PAUSE) { pause(myRun, off ? PAUSE_GPS_OFF : !App.screenVisible() && Perms.saverStopsGps(c) ? PAUSE_SAVER : PAUSE_NO_SIGNAL); return; }
             if (!arrived && fixed && w == Policy.GPS_OK && Policy.idleTooLong(sinceMoved, linked)) { pause(myRun, PAUSE_IDLE); return; }
             boolean wantLost = w != Policy.GPS_OK, wantDash = w == Policy.GPS_WAITING_DASH;
             if ((wantLost && !lost) || (wantDash && !dash)) {
@@ -887,6 +987,8 @@ final class OsmNavSource {
 
     /** GPS thread. */
     private void fix(int myRun, Location l) {
+        // one on its way when the last screen went, or asked for just then (begin): not used, see screensGone
+        if (!App.screenVisible() && !DashService.locationForNavigation()) return;
         if (l == null || !Geo.valid(l.getLatitude(), l.getLongitude())) return;
         NavSession n;
         boolean first;
@@ -906,7 +1008,7 @@ final class OsmNavSource {
             lon = l.getLongitude();
             accuracy = l.hasAccuracy() ? l.getAccuracy() : 0;
             fixAt = now;
-            if (anchorAt == 0 || Geo.distance(anchorLat, anchorLon, lat, lon) > Policy.IDLE_MOVE_M) {
+            if (anchorAt == 0 || Policy.idleMoved(Geo.distance(anchorLat, anchorLon, lat, lon), accuracy)) {
                 anchorLat = lat;
                 anchorLon = lon;
                 anchorAt = now;
@@ -918,10 +1020,10 @@ final class OsmNavSource {
             end(myRun, END_ALREADY_THERE, null, true);
             return;
         }
-        // the time of the fix on the wall clock (the arrival time is computed from it): now, less the fix's age
-        long age = Math.max(0, (SystemClock.elapsedRealtimeNanos() - l.getElapsedRealtimeNanos()) / 1_000_000);
-        Fix f = new Fix(l.getLatitude(), l.getLongitude(), l.hasAccuracy() ? l.getAccuracy() : Float.NaN,
-                l.hasBearing() ? l.getBearing() : Float.NaN, l.hasSpeed() ? l.getSpeed() : Float.NaN, System.currentTimeMillis() - age);
+        // intervals go by the time since the phone was started, which nobody sets; the arrival time by the phone's clock
+        Fix f = Fix.taken(l.getLatitude(), l.getLongitude(), l.hasAccuracy() ? l.getAccuracy() : Float.NaN,
+                l.hasBearing() ? l.getBearing() : Float.NaN, l.hasSpeed() ? l.getSpeed() : Float.NaN,
+                l.getElapsedRealtimeNanos() / 1_000_000, SystemClock.elapsedRealtime(), System.currentTimeMillis());
         n.onFix(f);
         deliver(c, myRun);
         tell();
@@ -967,13 +1069,22 @@ final class OsmNavSource {
         final NavSession n;
         final Context c;
         final Object myToken;
+        final boolean again;
         synchronized (this) {
             if (!active || run != myRun) return;
             n = session;
+            again = resumed;
             c = app;
             myToken = token;
         }
         if (n == null || c == null || event == null) return;
+        // taken up again, maybe with the phone in a pocket: the session tries once more by itself, the destination stays
+        if (again && (event == NavSession.Event.NO_ROUTE || event == NavSession.Event.FAILED)) {
+            DashService.logLine("offline navigation: no route after the pause, trying again");
+            deliver(c, myRun);
+            tell();
+            return;
+        }
         switch (event) {
             case NO_DATA:
                 // the ride cannot begin: end it and say what to do. Off the caller's thread: stop() must not run inside the session's callback

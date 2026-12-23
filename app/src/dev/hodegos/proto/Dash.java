@@ -59,16 +59,30 @@ public final class Dash implements Link.Listener {
         byte[] s = link.start();
         if (s.length >= 6) syncFw = Hex.u16(s, 1) + "." + Hex.u16(s, 3);
         events.log("sync OK, dash fw " + syncFw);
-        List<Proto.Cmd> r = requestBatch(Proto.CONTROL,
-                List.of(Proto.read(Proto.DASH_INFO), phoneStateNow(), Proto.dashSettings(new Proto.Prefs()), Proto.read(Proto.RIDE_STATE)),
-                List.of(replyTo(Proto.DASH_INFO), replyTo(Proto.PHONE_STATE), replyTo(Proto.DASH_SETTINGS), replyTo(Proto.RIDE_STATE)),
-                10_000);
+        String old = oldFirmware(s) ? "; its firmware " + syncFw + " is older than 4.0, which Hodegos may not support" : "";
+        List<Proto.Cmd> r;
+        try {
+            r = requestBatch(Proto.CONTROL,
+                    List.of(Proto.read(Proto.DASH_INFO), phoneStateNow(), Proto.dashSettings(new Proto.Prefs()), Proto.read(Proto.RIDE_STATE)),
+                    List.of(replyTo(Proto.DASH_INFO), replyTo(Proto.PHONE_STATE), replyTo(Proto.DASH_SETTINGS), replyTo(Proto.RIDE_STATE)),
+                    10_000);
+        } catch (IOException e) {
+            throw old.isEmpty() ? e : new IOException(e.getMessage() + old, e);
+        }
         events.log("opening exchange: " + r);
         // Without the device info or the answer to the clock sync this is not a working link (the dash is
         // half awake, or something else answered the sync): fail, so the caller closes it and tries again.
         if (r.get(0) == null || r.get(1) == null)
-            throw new IOException("the dash did not answer the opening exchange (" + (r.get(0) == null ? "device info" : "clock") + ")");
+            throw new IOException("the dash did not answer the opening exchange (" + (r.get(0) == null ? "device info" : "clock") + ")" + old);
         events.onState();
+    }
+
+    /**
+     * Does the sync reply name a dash of the first generation (protocol 0.0, hardware 0, firmware below 4.0)? It may
+     * not know link frames. Such a dash is tried like any other; the reason of a failed connect names its firmware.
+     */
+    public static boolean oldFirmware(byte[] sync) {
+        return sync.length >= 7 && sync[5] == 0 && sync[6] == 0 && Hex.u16(sync, 1) < 4;
     }
 
     public void close() {
@@ -77,8 +91,29 @@ public final class Dash implements Link.Listener {
         worker.shutdownNow();               // and when the link was closed before: still no thread left behind
     }
 
+    /** The offset of local time from UTC that the dash was last told (Integer.MIN_VALUE: it has to be told). */
+    private volatile int toldOffset = Integer.MIN_VALUE;
+
+    private static int offsetNow() {
+        Calendar c = Calendar.getInstance();
+        return c.get(Calendar.ZONE_OFFSET) + c.get(Calendar.DST_OFFSET);
+    }
+
+    /** The phone's clock was set: tell the dash. Returns at once. Without an answer the next riding poll sends it again. */
+    public void sendClock() {
+        try {
+            worker.execute(() -> {
+                boolean told = false;
+                try { told = request(phoneStateNow(), ridingReplyMs) != null; } catch (IOException | RuntimeException e) { events.log("clock not sent: " + e.getMessage()); }
+                if (!told) toldOffset = Integer.MIN_VALUE;
+            });
+        } catch (java.util.concurrent.RejectedExecutionException ignored) {     // the link is closing
+        }
+    }
+
     /** PHONE_STATE for now. */
     public byte[] phoneStateNow() {
+        toldOffset = offsetNow();
         Calendar c = Calendar.getInstance();
         return Proto.phoneState(c, battery.getAsInt());
     }
@@ -104,12 +139,12 @@ public final class Dash implements Link.Listener {
         waiters.addAll(ws);
         try {
             link.send(session, cmds);
-            long end = System.currentTimeMillis() + timeoutMs;
+            long end = Mono.ms() + timeoutMs;
             synchronized (waiters) {
                 while (true) {
                     boolean all = true;
                     for (Waiter w : ws) if (w.result == null) all = false;
-                    long left = end - System.currentTimeMillis();
+                    long left = end - Mono.ms();
                     if (all || left <= 0 || !link.isRunning()) break;
                     try { waiters.wait(left); } catch (InterruptedException e) { throw new IOException(e); }
                 }
@@ -125,6 +160,16 @@ public final class Dash implements Link.Listener {
     /** Send without waiting for a reply (NOTIFY commands like NAV_UPDATE). Blocks until the link ack. */
     public void send(byte[]... cmds) throws IOException {
         link.send(Proto.sessionOf(cmds[0][2] & 0xFF), cmds);
+    }
+
+    /**
+     * "Lights on" got no answer in time. The link goes on sending that frame, so the lights may start to blink later:
+     * "off" goes out behind it, and frames keep their order. What comes of it is not needed.
+     */
+    public void lightsOffAfterAll() {
+        if (!link.isRunning()) return;
+        try { request(Proto.pulseLight(false), 5000); }
+        catch (IOException | RuntimeException e) { events.log("lights off: " + e.getMessage()); }
     }
 
     // ---------------------------------------------------------------- Link.Listener
@@ -156,12 +201,7 @@ public final class Dash implements Link.Listener {
                 break;
             case Proto.EVT_TIME_WANTED:
                 events.log("dash asked for the time, sending PHONE_STATE");
-                try {
-                    worker.execute(() -> {
-                        try { request(phoneStateNow(), 5000); } catch (IOException | RuntimeException e) { events.log("time reply failed: " + e.getMessage()); }
-                    });
-                } catch (java.util.concurrent.RejectedExecutionException ignored) {     // the link is closing
-                }
+                sendClock();
                 break;
             case Proto.EVT_KEY_ON:
             case Proto.EVT_RIDE:
@@ -212,7 +252,7 @@ public final class Dash implements Link.Listener {
         return !answered && !heardFromDash && !transferProgress;
     }
 
-    /** Poll RIDE_STATE every ridingPollMs (about 10 s). */
+    /** Poll RIDE_STATE every ridingPollMs (about 10 s), and tell the dash the time when the phone's offset from UTC has changed. */
     public void startRidingPoll() {
         if (polling) return;
         polling = true;
@@ -224,6 +264,8 @@ public final class Dash implements Link.Listener {
                 try {
                     Thread.sleep(ridingPollMs);
                     if (!polling) break;
+                    // another time zone, or summer time began or ended (Android announces only the first): the dash's clock follows
+                    if (offsetNow() != toldOffset && request(phoneStateNow(), ridingReplyMs) == null) toldOffset = Integer.MIN_VALUE;
                     answered = request(Proto.read(Proto.RIDE_STATE), ridingReplyMs) != null;
                 } catch (Exception e) {
                     problem = String.valueOf(e.getMessage());
