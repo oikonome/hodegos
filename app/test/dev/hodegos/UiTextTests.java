@@ -3,6 +3,9 @@ package dev.hodegos;
 import dev.hodegos.proto.Policy;
 import dev.hodegos.route.Downloads;
 import dev.hodegos.route.Places;
+import java.io.File;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 
 /**
  * Self-tests for the texts and labels the screens build from plain code: labels handed over by other apps
@@ -17,7 +20,9 @@ final class UiTextTests {
         if (!ok) failures++;
     }
 
-    static void run() {
+    private static String read(String file) throws java.io.IOException { return new String(Files.readAllBytes(new File(file).toPath()), StandardCharsets.UTF_8); }
+
+    static void run() throws java.io.IOException {
         // ---- labels from other apps
         check(Places.externalLabel("Cafe Luna").equals("Cafe Luna") && Places.externalLabel("Mill Rd. 12, Unit #4 (rear)").equals("Mill Rd. 12, Unit #4 (rear)"),
                 "outside label: plain Latin text, digits and common punctuation are kept");
@@ -59,5 +64,35 @@ final class UiTextTests {
         check(plain, "offline maps: no message says \"file\" or \"tile\", none is longer than 70 characters");
         check(Downloads.MSG_FULL.equals("Not enough storage. Free up space or pick a smaller area.") && Downloads.MSG_GONE.equals("This map is not available right now."),
                 "offline maps: a full phone and a missing map say what to do");
+        check(Downloads.stuckNote(false, false, "", true).isEmpty() && Downloads.stuckNote(true, false, Downloads.MSG_WIFI, true).equals("Waiting for Wi-Fi.")
+                && Downloads.stuckNote(false, true, Downloads.MSG_FULL, true).equals("Download stopped. " + Downloads.MSG_FULL),
+                "offline maps: a screen reader is told why a download waits or stopped, and nothing while it runs");
+        check(Downloads.stuckNote(true, false, Downloads.MSG_WIFI, false).isEmpty() && Downloads.stuckNote(true, false, Downloads.MSG_NO_NETWORK, false).equals("Waiting for the internet."),
+                "offline maps: after \"Use mobile data\" a screen reader is not told of the wait for Wi-Fi, but still of a missing network");
+
+        // ---- renaming a favorite: the dialog says why not
+        Places fav = new Places();
+        fav.setFavourite("Home", 10, 20);
+        fav.setFavourite("Gym", 11, 21);
+        check(fav.renameRefused("Gym", " home ").equals("Another favorite has that name.") && fav.renameRefused("Gym", "  ").equals("Type a name.")
+                && fav.renameRefused("Gym", "Club").isEmpty() && fav.renameRefused("Gym", "GYM").isEmpty() && fav.renameRefused("Gone", "Home").isEmpty(),
+                "favorites: a name in use or an empty one is refused with the reason; a new name, or its own in other letters, is not");
+
+        // ---- what the screens' own code must have (no phone here to look at them)
+        String src = "app/src/dev/hodegos/", rebuilt = "";
+        for (File f : new File(src).listFiles()) {
+            String code = f.getName().endsWith("Activity.java") ? read(f.getPath()) : "";
+            if (code.contains("removeAllViews()") && !code.contains("place.keep(")) rebuilt += " " + f.getName();
+        }
+        check(rebuilt.isEmpty(), "every screen that builds its controls anew keeps a screen reader's place" + rebuilt);
+        check(read(src + "FindActivity.java").contains("EXTRA_EXCLUDE_COMPONENTS") && read("app/AndroidManifest.xml").replaceAll("\\s+", " ")
+                        .matches(".*<queries>.*<action android:name=\"android.intent.action.VIEW\" /> <data android:scheme=\"geo\" />.*</queries>.*"),
+                "\"Open in maps app\" leaves Hodegos itself out, and Android lets it see the maps apps");
+        String dash = read(src + "DashScreensActivity.java");
+        check(!dash.contains("result.setMaxLines"), "the result under \"Send to dash\" is never cut");
+        check(dash.matches("(?s).*Faces\\.queue\\(this, sel\\);\\s+sayState\\(\\);.*") && dash.contains("Faces.cancelPending(this, tab); sayState();"),
+                "a design queued for the dash, or taken back, is answered to a screen reader");
+        check(read(src + "NavigateActivity.java").contains("if (results != null && !found.isEmpty()) place.say("),
+                "a search that ends after another place was picked is not spoken");
     }
 }

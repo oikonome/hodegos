@@ -88,7 +88,6 @@ public class HomeActivity extends Activity implements DashService.Listener, Osm.
         right.addView(face, Ui.square(this, 104));
         faceCaption = Ui.text(this, 13, Ui.HINT, false);
         faceCaption.setGravity(Gravity.CENTER);
-        faceCaption.setMaxLines(2);
         right.addView(faceCaption, new LinearLayout.LayoutParams(Ui.dp(this, 104), LinearLayout.LayoutParams.WRAP_CONTENT));
         LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         rp.leftMargin = Ui.dp(this, 12);

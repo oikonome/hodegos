@@ -163,6 +163,12 @@ public final class Places {
         return true;
     }
 
+    /** Why {@link #renameFavourite} would refuse, for the rename dialog; "" when it would not (or the favourite is gone). */
+    public String renameRefused(String oldName, String newName) {
+        Place old = favourite(oldName), other = favourite(newName);
+        return cleanName(newName).isEmpty() ? "Type a name." : old != null && other != null && other != old ? "Another favorite has that name." : "";
+    }
+
     public boolean deleteFavourite(String name) {
         Place p = favourite(name);
         return p != null && favourites.remove(p);

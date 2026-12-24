@@ -114,6 +114,9 @@ final class NavUiTests {
         check(Policy.AUTO_RESUME_MAX_MS == 3 * 60 * min && Policy.autoResume(true, 3 * 60 * min - 1, true, true) && !Policy.autoResume(true, 3 * 60 * min, true, true)
                         && !Policy.autoResume(true, 11 * 60 * min, true, true) && !Policy.pauseExpired(1000 + 11 * 60 * min, 1000),
                 "... and only for 3 hours: an older pause waits for Resume, which has the whole 12");
+        check(Policy.planHoldsResume(true, true, 5 * 60 * min) && Policy.planHoldsResume(true, false, 10 * min - 1) && !Policy.planHoldsResume(true, false, 10 * min)
+                        && !Policy.planHoldsResume(false, true, 0) && !Policy.planHoldsResume(false, false, 0),
+                "... not while a new destination is on the Navigate screen, nor for 10 minutes after that screen was left; a plan forgotten there does not hold it back");
         check(Policy.mayAutoResume(true, false, 0) && Policy.mayAutoResume(true, false, 3 * 60 * min - 1) && !Policy.mayAutoResume(true, false, 3 * 60 * min)
                         && !Policy.mayAutoResume(true, true, 0) && !Policy.mayAutoResume(false, false, 0),
                 "... the dash service stays for a pause for those 3 hours, and not at all for one at the destination, which only Resume takes up");

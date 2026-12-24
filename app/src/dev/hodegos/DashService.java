@@ -712,6 +712,8 @@ public final class DashService extends Service {
     private final Backoff autoBackoff = new Backoff(AUTO_RETRY_MS);
     /** When the dash was last connected or last gave a sign of life (elapsedRealtime): see Policy.rest. */
     private volatile long idleSince = SystemClock.elapsedRealtime();
+    /** The last link ended with Bluetooth off, and Bluetooth has not come on since: see Policy.restAfterMs. */
+    private volatile boolean lostToBluetoothOff;
     private volatile boolean resting;
     private final Object autoLock = new Object(), connLock = new Object();
     private ScheduledFuture<?> autoNext;            // guarded by autoLock
@@ -791,6 +793,7 @@ public final class DashService extends Service {
             @Override public boolean claimLink() { return !destroyed && GATE.claim(LinkGate.NAVIGATION); }
             @Override public void releaseLink(boolean taskWasOpen) { if (!destroyed) GATE.release(LinkGate.NAVIGATION, taskWasOpen); }
         }, new NavRenderer(this::battery));
+        GATE.release(LinkGate.NAVIGATION, false);      // left over from an instance that was gone before its link had closed
         // one step with navUpdate: a state that ends the navigation meanwhile either finds this instance or is
         // the one read here; an ended navigation is never put back on the dash
         synchronized (NAV_LOCK) {
@@ -1328,6 +1331,7 @@ public final class DashService extends Service {
     /** The user chose Disconnect: close the link and leave it closed until they choose Connect. */
     void disconnect() {
         Config.setUserDisconnected(this, true);
+        lostToBluetoothOff = false;
         synchronized (autoLock) { if (autoNext != null) autoNext.cancel(false); }      // nothing looks for the dash until Connect
         cancelAutoAlarm(this);
         holdAutoWake(this, false);
@@ -1367,6 +1371,7 @@ public final class DashService extends Service {
             dash = null;
             dashAddress = null;
             ready = false;
+            if (wasUp) lostToBluetoothOff = Boolean.FALSE.equals(bluetoothOn(this)) && !Config.userDisconnected(this);
             weatherAlarm(this, -1);
             // Parked spot: a link that was up is gone. If the key was on during it and the spot was not already
             // saved at key off (the better moment), save it now. A link that only ever saw the key off (it came
@@ -1408,7 +1413,10 @@ public final class DashService extends Service {
         btStateRx = new BroadcastReceiver() {
             @Override public void onReceive(Context c, Intent i) {
                 try {
-                    if (i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1) == BluetoothAdapter.STATE_ON) kickAuto(3000);
+                    if (i.getIntExtra(BluetoothAdapter.EXTRA_STATE, -1) == BluetoothAdapter.STATE_ON) {
+                        kickAuto(3000);
+                        lostToBluetoothOff = false;     // after the kick, which starts the idle time over
+                    }
                     notifyState();          // Home says "Bluetooth off" while it is
                 } catch (RuntimeException e) {
                     Log.w(TAG, "bluetooth state: " + e);
@@ -1497,11 +1505,14 @@ public final class DashService extends Service {
             // sleeping phone, where the timer stands still, a try wakes it at most every 15 minutes. That is
             // enough for a backup: key on is seen by the manifest receiver (AclReceiver), which is the main way in.
             long alarm = Policy.tickAlarmMs(alarmUseful() && !savedDashForgotPhone(this), delayMs, App.screenVisible(), AUTO_RETRY_MS[AUTO_RETRY_MS.length - 1],
-                    Policy.REST_AFTER_MS - (SystemClock.elapsedRealtime() - idleSince));
+                    toRestMs());
             if (alarm >= 0) setAutoAlarm(this, alarm);
             else cancelAutoAlarm(this);
         }
     }
+
+    /** From now until the service may stop; below 0 when that moment is past. */
+    private long toRestMs() { return Policy.restAfterMs(lostToBluetoothOff) - (SystemClock.elapsedRealtime() - idleSince); }
 
     private boolean alarmUseful() {
         try {
@@ -1562,7 +1573,7 @@ public final class DashService extends Service {
                 else {
                     // the next try, but not later than the moment the service may stop: without this the look
                     // whether to stop waits for the next try, which can be minutes after the rule's time
-                    long toRest = Policy.REST_AFTER_MS - (SystemClock.elapsedRealtime() - idleSince) + 500;
+                    long toRest = toRestMs() + 500;
                     long next = nextAutoDelay();
                     scheduleAuto(toRest > 0 ? Math.min(next, Math.max(1000, toRest)) : next);
                 }
@@ -1580,13 +1591,14 @@ public final class DashService extends Service {
      * opening the app. Not the same as Quit: that one stays stopped at key on.
      */
     private boolean restNow() {
+        long after = Policy.restAfterMs(lostToBluetoothOff);       // read before idleSince: Bluetooth coming on sets that first
         if (resting || isConnected() || dash != null || attempt != null || autoTrying) return false;
         boolean busy = pairingNow() || manualQueued.get() > 0;
         busy |= Osm.active() || Osm.mayAutoResume();       // a pause that waits for Resume needs no service
-        if (!Policy.rest(SystemClock.elapsedRealtime() - idleSince, App.screenVisible(), busy)) return false;
+        if (!Policy.rest(SystemClock.elapsedRealtime() - idleSince, after, App.screenVisible(), busy)) return false;
         resting = true;
         rested = true;
-        logLine("no dash for " + Policy.REST_AFTER_MS / 60_000 + " minutes: stopping until key on");
+        logLine("no dash for " + after / 60_000 + " minutes: stopping until key on");
         cancelAutoAlarm(this);
         final int decidedAt = kicks;
         new android.os.Handler(android.os.Looper.getMainLooper()).post(() -> {

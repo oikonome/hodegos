@@ -9,6 +9,7 @@ import android.location.LocationManager;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.ViewGroup;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -60,6 +61,11 @@ public class MapsActivity extends Activity {
     private TextView progressText;
     private ProgressBar progressBar;
     private int shownState = -1, shownPending = -1;
+    private KeepPlace place;
+    /** note is new: a screen reader says it once. */
+    private boolean noteNew;
+    /** Why the download waits or stopped, as last said (null: the page has not been drawn yet). */
+    private String stuckSaid;
 
     /** The button that leads here for a missing map: a build without a store does not download any. */
     static String getLabel(Context c) { return PackSource.get(c) == null ? "Add map files" : "Download the map"; }
@@ -73,6 +79,7 @@ public class MapsActivity extends Activity {
         super.onCreate(b);
         alive = true;
         root = Ui.screen(this, "Offline maps", true);
+        place = new KeepPlace((ViewGroup) root.getParent().getParent());
         regions = PackSource.offered(this, RoutingFiles.regions(this));
         if (b != null) {
             mode = b.getInt("mode", AROUND);
@@ -191,11 +198,14 @@ public class MapsActivity extends Activity {
                 locating = false;
                 if (got != null) { hereLat = got.location.getLatitude(); hereLon = got.location.getLongitude(); located = true; }
                 if (alive) render();
+                if (alive && got == null && mode == AROUND) place.say(noPosition());
             });
         }, "hodegos-maps-locate");
         t.setDaemon(true);
         t.start();
     }
+
+    private String noPosition() { return Perms.locationOn(this) ? "The phone gave no location." : "Location is off."; }
 
     // ---------------------------------------------------------------- what is selected
 
@@ -244,10 +254,32 @@ public class MapsActivity extends Activity {
         if (s.state != shownState || pending != shownPending || progressText == null) { render(); return; }
         progressText.setText(s.state == MapDownloader.WAITING ? s.message : progress(s));
         if (progressBar != null) progressBar.setProgress(Downloads.percent(s.bytesDone, s.bytesTotal));
+        sayNews(s);
     }
 
     private void render() {
         if (!alive) return;
+        place.keep(this::build);
+        sayNews(MapDownloader.status(this));
+    }
+
+    /** The answer to a tap, to its line on the page and to a screen reader. */
+    private void answer(String text) {
+        note = text;
+        noteNew = true;
+        render();
+    }
+
+    /** What a screen reader has to be told: a new note, and why the download waits or stopped (once, never the progress). */
+    private void sayNews(MapDownloader.Status st) {
+        String words = noteNew ? note : "", stuck = Downloads.stuckNote(st.state == MapDownloader.WAITING, st.state == MapDownloader.STOPPED, st.message, MapDownloader.wifiOnly(this));
+        noteNew = false;
+        if (stuckSaid != null && !stuck.isEmpty() && !stuck.equals(stuckSaid)) words = (words + " " + stuck).trim();
+        if (stuckSaid == null || !stuck.isEmpty() || st.state == MapDownloader.IDLE) stuckSaid = stuck;
+        place.say(words);
+    }
+
+    private void build() {
         root.removeAllViews();
         progressText = null;
         progressBar = null;
@@ -260,7 +292,7 @@ public class MapsActivity extends Activity {
         shownState = st.state;
         shownPending = MapDownloader.pending(this);
         String notice = MapDownloader.takeNotice();
-        if (notice != null) note = notice;
+        if (notice != null) { note = notice; noteNew = true; }
         Set<String> have = RoutingFiles.installedNames(this);
         // tiles that no pack had: not counted as "to download", not asked for again
         Set<String> gone = MapDownloader.absent(this);
@@ -399,6 +431,7 @@ public class MapsActivity extends Activity {
     /** "Resume": over mobile data, which "Wi-Fi only" would have kept it from, only after the question about the size. */
     private void resume() {
         if (MapDownloader.metered(this) && !MapDownloader.wifiOnly(this)) { useMobileData(); return; }
+        stuckSaid = "";             // the same reason again is an answer to this tap
         MapDownloader.start(this);
         render();
     }
@@ -411,6 +444,7 @@ public class MapsActivity extends Activity {
                 .setTitle(left > 0 ? "Download " + Downloads.size(left) + " on mobile data?" : "Download on mobile data?")
                 .setMessage("Your mobile data may be charged." + (MapDownloader.wifiOnly(this) ? " This switches \"Wi-Fi only\" off." : ""))
                 .setPositiveButton("Download", (d, w) -> {
+                    stuckSaid = "";
                     MapDownloader.setWifiOnly(this, false);         // the waiting download looks again and goes on
                     MapDownloader.start(this);
                     note = "";
@@ -438,7 +472,7 @@ public class MapsActivity extends Activity {
         card.addView(row, Ui.block(this, 10));
         if (!located) {
             boolean on = Perms.locationOn(this);
-            card.addView(Ui.text(this, locating ? "Finding where you are\u2026" : on ? "The phone gave no location." : "Location is off.", Ui.T_SMALL, locating ? Ui.DIM : Ui.WARN, false), Ui.block(this, 8));
+            card.addView(Ui.text(this, locating ? "Finding where you are\u2026" : noPosition(), Ui.T_SMALL, locating ? Ui.DIM : Ui.WARN, false), Ui.block(this, 8));
             if (!locating) card.addView(Ui.secondary(this, on ? "Try again" : "Open Location settings", v -> {
                 if (Perms.locationOn(this)) { locate(); render(); } else Perms.openLocationSettings(this);
             }), Ui.block(this, 6));
@@ -489,18 +523,18 @@ public class MapsActivity extends Activity {
         long bytes = traffic(tiles, have);
         boolean metered = MapDownloader.metered(this), wifiOnly = MapDownloader.wifiOnly(this);
         Runnable go = () -> {
+            stuckSaid = "";
             ChosenMaps chosen = RoutingFiles.chosen(this);
             String id = idOrNull != null ? idOrNull : selectedId(chosen, tiles);
             boolean kept = extend ? chosen.extend(id, name, tiles) : chosen.put(id, name, tiles);
             if (kept) RoutingFiles.saveChosen(this, chosen);
             // with packs the queue holds what the screen counted: the tiles and the others their packs bring
             int added = MapDownloader.enqueue(this, new ArrayList<>(PackSource.whole(this, tiles, have)), false);
-            note = added == 0 && MapDownloader.pending(this) == 0 ? name + " is on this phone." : "";
             if (extend) wanted = new ArrayList<>();
             quick = false;
-            render();
+            answer(added == 0 && MapDownloader.pending(this) == 0 ? name + " is on this phone." : "");
         };
-        if (!Downloads.fits(room(tiles, have), RoutingFiles.freeBytes(this))) { note = Downloads.MSG_FULL; render(); return; }
+        if (!Downloads.fits(room(tiles, have), RoutingFiles.freeBytes(this))) { answer(Downloads.MSG_FULL); return; }
         if (!Downloads.needsConfirm(bytes, metered, wifiOnly)) { go.run(); return; }
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Download " + Downloads.size(bytes) + "?")
                 .setMessage(metered && !wifiOnly ? "Your mobile data may be charged." : name + " is a large download.")
@@ -509,7 +543,7 @@ public class MapsActivity extends Activity {
 
     private void update(ChosenMaps.Entry e, String name) {
         List<String> old = MapDownloader.outdated(this, e.tiles);
-        if (old.isEmpty()) { note = name + " is up to date."; render(); return; }
+        if (old.isEmpty()) { answer(name + " is up to date."); return; }
         // what really comes, asked about: the whole packs of the maps to renew
         List<String> all = new ArrayList<>(PackSource.whole(this, old, null));
         long bytes = regions.bytes(all) + PackSource.namesToDownload(this, all, null);
@@ -522,8 +556,8 @@ public class MapsActivity extends Activity {
         for (String t : all) if (have.contains(t) || needed.contains(t)) renew.add(t);
         long room = regions.largestBytes(renew) + regions.bytesToDownload(renew, have) + PackSource.namesToDownload(this, renew, have) + PackSource.spare(this, all, null);
         boolean metered = MapDownloader.metered(this), wifiOnly = MapDownloader.wifiOnly(this);
-        Runnable go = () -> { MapDownloader.enqueue(this, renew, true); note = ""; render(); };
-        if (!Downloads.fits(room, RoutingFiles.freeBytes(this))) { note = Downloads.MSG_FULL; render(); return; }
+        Runnable go = () -> { stuckSaid = ""; MapDownloader.enqueue(this, renew, true); note = ""; render(); };
+        if (!Downloads.fits(room, RoutingFiles.freeBytes(this))) { answer(Downloads.MSG_FULL); return; }
         if (!Downloads.needsConfirm(bytes, metered, wifiOnly)) { go.run(); return; }
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Update " + name + "?")
                 .setMessage("Up to " + Downloads.size(bytes) + ". Unchanged maps are skipped."
@@ -604,7 +638,7 @@ public class MapsActivity extends Activity {
     private void renderOwnFiles() {
         // the result of an add, also of one an earlier screen began
         String added = started ? adds.takeNote() : null;
-        if (added != null) note = added;
+        if (added != null) { note = added; noteNew = true; }
         boolean adding = adds.running();
         if (!note.isEmpty()) root.addView(Ui.text(this, note, Ui.T_SMALL, Ui.ACCENT_HI, false), Ui.block(this, 8));
         // what the screen before this one found missing: the route's files, or (from setup) those around the phone
@@ -639,8 +673,7 @@ public class MapsActivity extends Activity {
             startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
                     .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), REQ_ADD);
         } catch (RuntimeException e) {
-            note = "No file picker on this phone.";
-            render();
+            answer("No file picker on this phone.");
         }
     }
 

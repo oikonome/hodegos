@@ -14,7 +14,8 @@ import java.util.TimeZone;
  * the last minutes for the next {@link #PACE_HORIZON_S} of the plan, the pace of the whole ride (within
  * narrower bounds) for the rest. Time spent standing is not counted, nor is a minute in which less than
  * {@link #PACE_SLOW_SHARE} of the planned way was made (a jam, stop-and-go), so a stop moves the arrival time
- * by the length of the stop and no more. The arrival time moves by at most {@link #ARRIVAL_STEP_S} per fix,
+ * by the length of the stop and no more. A ferry's time is taken as planned and says nothing about the rider's
+ * pace. The arrival time moves by at most {@link #ARRIVAL_STEP_S} per fix,
  * and the minutes shown (arrival and time to go) have {@link #ARRIVAL_HOLD_MIN} of slack before they change. A roundabout stays on the dash until it is
  * left; a manoeuvre is passed only by riding on beyond it ({@link #OVER_M}), not by standing at a light before
  * it, and comes back only {@link #CURSOR_BACK_M} before its place. "Make a
@@ -44,7 +45,7 @@ public final class Guide {
      * degrees; or, whatever the heading, this far beyond it, or half the way to the next manoeuvre when that is
      * less. Before a red light position noise reaches the corner too.
      */
-    public static final double OVER_HEADING_DEG = 45, OVER_M = 25;
+    public static final double OVER_HEADING_DEG = 45, OVER_M = 25, OVER_WALKING_M = 8;
     /** The pace factor always stays in these bounds. */
     public static final double PACE_MIN = 0.6, PACE_MAX = 2.0;
     /** Only time at or above this speed counts for the pace ... */
@@ -110,6 +111,8 @@ public final class Guide {
     private long paceT;
     private double paceRouteS, movingS, plannedS, riddenPlanS;
     private Maneuver shown;
+    private OnFoot onFoot = new OnFoot(false);
+    private boolean standing;
 
     private NavState last;
     private int lastType, lastExit, lastQ, lastMin, lastEtaMin, lastCursor = -1;
@@ -139,6 +142,7 @@ public final class Guide {
         allMovingS = before.allMovingS;
         allPlannedS = before.allPlannedS;
         riddenPlanS = before.riddenPlanS;
+        onFoot = before.onFoot;
     }
 
     /** Distances in miles and feet from the next update on (the dash's unit was changed during the ride). */
@@ -161,12 +165,15 @@ public final class Guide {
     private double endOf(Maneuver m) { return route.metersAt(m.throughIndex); }
 
     /** Has the rider passed this manoeuvre (not the last one)? One at the very start of the route is over at once. */
-    private boolean over(int i, double along, boolean standing, double bearingDiff) {
+    private boolean over(int i, double along, boolean walking, double bearingDiff) {
         double end = endOf(route.maneuvers.get(i));
         if (end <= 0) return true;
         // two turns close together: a light between them can stop the rider before the heading has come round
         double far = Math.max(0, Math.min(OVER_M, (route.metersAt(route.maneuvers.get(i + 1).index) - end) / 2));
-        return along > end + far || along > end && !standing && (Double.isNaN(bearingDiff) || bearingDiff < OVER_HEADING_DEG);
+        if (along > end + far) return true;
+        // at walking pace (also in a jam before a light) noise and ride are alike: a little beyond the place, and a heading
+        if (walking) return along > end + OVER_WALKING_M && bearingDiff < OVER_HEADING_DEG;
+        return along > end && !standing && (Double.isNaN(bearingDiff) || bearingDiff < OVER_HEADING_DEG);
     }
 
     /** The state for this match; the same object as last time when the dash would show the same. */
@@ -177,7 +184,8 @@ public final class Guide {
                 && (Double.isNaN(prevRemainingM) ? route.totalMeters <= ARRIVE_APPROACH_M : prevRemainingM <= ARRIVE_APPROACH_M)) arrived = true;
         prevRemainingM = remainingM;
         // standing a little short of the end for a while: that is where the rider wanted to be
-        boolean standing = f.hasSpeed() && f.speedMps < OffRoute.MOVING_MPS;
+        boolean walking = f.hasSpeed() && onFoot.update(f, f.speedMps) && f.speedMps < OffRoute.MOVING_MPS;
+        standing = f.hasSpeed() && f.speedMps < OffRoute.MOVING_MPS && !walking;
         if (!standing || havePrevFix && f.timeMs - prevFixMs > OffRoute.GAP_MS) standSince = -1;
         if (standing && standSince < 0) standSince = f.timeMs;
         havePrevFix = true;
@@ -188,11 +196,11 @@ public final class Guide {
         List<Maneuver> ms = route.maneuvers;
         int lastIdx = ms.size() - 1;
         while (cursor > 0 && endOf(ms.get(cursor - 1)) > along + CURSOR_BACK_M) cursor--;
-        while (cursor < lastIdx && over(cursor, along, standing, m.bearingDiff)) cursor++;
+        while (cursor < lastIdx && over(cursor, along, walking, m.bearingDiff)) cursor++;
         if (arrived) cursor = lastIdx;
 
         // riding against the route: "Make a U-turn" instead of a manoeuvre that lies behind the rider's back
-        boolean moving = f.hasBearing() && (!f.hasSpeed() || f.speedMps >= OffRoute.MOVING_MPS) && !Double.isNaN(m.bearingDiff);
+        boolean moving = f.hasBearing() && !standing && !Double.isNaN(m.bearingDiff);
         boolean onLine = m.offM <= Math.max(OffRoute.OFF_MIN_M, f.hasAccuracy() ? OffRoute.OFF_ACCURACY_FACTOR * f.accuracyM : 0);
         if (startUturn && along <= START_M) {
             // at, or past, the first point of a route that begins by turning round: until the rider has turned.
@@ -240,7 +248,8 @@ public final class Guide {
         boolean jump = paceStarted && (along < timeAlong - JUMP_M || along > timeAlong + JUMP_M + Math.max(0, dt) * RouteMatcher.AHEAD_PER_SECOND_M);
         timeAlong = jump ? along : Math.max(timeAlong, along);
         double routeS = route.secondsAtMeters(timeAlong);
-        if (jump || paceStarted && dt > PACE_MAX_GAP_S) chunkS = chunkMovingS = chunkPlannedS = chunkMovingPlannedS = 0;      // a jump or a GPS gap says nothing
+        // a jump or a GPS gap says nothing, nor does a ferry
+        if (jump || paceStarted && dt > PACE_MAX_GAP_S || route.ferryAt(m.segment)) chunkS = chunkMovingS = chunkPlannedS = chunkMovingPlannedS = 0;
         else if (paceStarted && dt > 0) {
             double planned = routeS - paceRouteS;
             chunkS += dt;
@@ -271,8 +280,8 @@ public final class Guide {
             double all = Math.max(PACE_FAR_MIN, Math.min(PACE_FAR_MAX, allMovingS / allPlannedS));
             farPace = 1 + (all - 1) * Math.min(1, (riddenPlanS - PACE_AFTER_S) / (PACE_FAR_FULL_S - PACE_AFTER_S));
         }
-        double left = route.totalSeconds - routeS;
-        double want = f.timeMs + 1000 * (Math.min(left, PACE_HORIZON_S) * pace + Math.max(0, left - PACE_HORIZON_S) * farPace);
+        double ferryS = route.ferrySecondsFrom(timeAlong), left = route.totalSeconds - routeS - ferryS;
+        double want = f.timeMs + 1000 * (ferryS + Math.min(left, PACE_HORIZON_S) * pace + Math.max(0, left - PACE_HORIZON_S) * farPace);
         // the arrival time moves a step at a time
         double stepMs = 1000 * (ARRIVAL_STEP_S + Math.max(0, Math.min(dt, PACE_MAX_GAP_S)));
         arrivalMs = Double.isNaN(arrivalMs) ? want : Math.max(arrivalMs - stepMs, Math.min(arrivalMs + stepMs, want));
@@ -301,8 +310,8 @@ public final class Guide {
         String remText = arrived ? null : last != null && remKey == lastRemKey && last.remainingDistance != null ? last.remainingDistance : Units.distance(remainingM, miles);
         lastRemKey = remKey;
         boolean leftHand = dev.hodegos.geo.DrivingSide.left(f.lat, f.lon);
-        // a U-turn goes to the left, where traffic keeps left to the right: a negative code, as for a clockwise roundabout
-        int exit = next.type == Maneuver.UTURN ? (leftHand ? -1 : 0) : next.exitCode();
+        // a U-turn goes to the left, where traffic keeps left to the right, over a divided road the way the route goes: a negative code, as for a clockwise roundabout
+        int exit = next.type == Maneuver.UTURN ? ((Float.isNaN(next.exitTurn) ? leftHand : next.exitTurn > 0) ? -1 : 0) : next.exitCode();
         // the road being ridden: by the place on a route that carries names, else the road before the manoeuvre
         String curRoad = route.hasRoads() && next != TURN_ROUND ? route.roadAt(m.segment) : next.roadBefore;
         // the road the manoeuvre leads onto; without a name the instruction takes its place
@@ -367,6 +376,8 @@ public final class Guide {
      * state {@link #update} gave says "Make a U-turn" all the same, and the caller shows something else.
      */
     public boolean turnRoundTooFast() { return shown == TURN_ROUND && (fast || oneWayStart) && !arrived; }
+    /** At the last update the rider stood still: slow, and not walking either. */
+    boolean standing() { return standing; }
     /** Exact metres to the next manoeuvre at the last update. */
     public double distanceToNext() { return distM; }
     public double remainingMeters() { return remainingM; }

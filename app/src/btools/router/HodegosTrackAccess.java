@@ -69,5 +69,16 @@ public final class HodegosTrackAccess {
         }
     }
 
+    /** How much the route turns at track point i, degrees, right positive; 0 when unknown. */
+    public static float turnAt(OsmTrack t, int i) {
+        MessageData m = t == null || t.nodes == null || i < 0 || i + 1 >= t.nodes.size() ? null : t.nodes.get(i + 1).message;
+        return m == null ? 0 : m.turnangle;
+    }
+
+    /** Do other ways meet the route at track point i, also ones that may not be ridden from there? */
+    public static boolean isJunction(OsmTrack t, int i) {
+        return t != null && t.nodes != null && i > 0 && i < t.nodes.size() - 1 && t.getFromDetourMap(t.nodes.get(i).getIdFromPos()) != null;
+    }
+
     private static String tags(MessageData m) { return m == null || m.wayKeyValues == null ? "" : m.wayKeyValues; }
 }

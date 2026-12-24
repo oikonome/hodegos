@@ -491,7 +491,7 @@ final class OsmNavSource {
 
     /**
      * The dash has connected, its key was switched on, or it began to ride. A paused navigation goes on, if it
-     * was paused less than 3 hours ago, not at its destination, and Android hands out positions right now without the "all the time"
+     * was paused less than 3 hours ago, not at its destination, no new destination is being planned, and Android hands out positions right now without the "all the time"
      * permission (that is for the parked spot only); otherwise it stays paused and its
      * notification's Resume opens the screen. Any thread.
      */
@@ -504,7 +504,7 @@ final class OsmNavSource {
                 boolean there;
                 synchronized (this) { since = SystemClock.elapsedRealtime() - pausedAt; there = pausedThere; }
                 if (there || !Policy.autoResume(paused, since, App.screenVisible(), DashService.locationForNavigation())) return;
-                if (!Config.SOURCE_OSM.equals(Config.navSource(c))) return;
+                if (!Config.SOURCE_OSM.equals(Config.navSource(c)) || NavigateActivity.planning()) return;
                 resume(c);
             } catch (RuntimeException e) {
                 Log.w(TAG, "navigation resume: " + e.getClass().getSimpleName());

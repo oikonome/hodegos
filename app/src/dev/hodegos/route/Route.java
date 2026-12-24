@@ -16,10 +16,15 @@ public final class Route {
     /** The direction a route sets off in is measured over this many metres: its first segment may be a short hop sideways onto the road. */
     public static final double START_DIRECTION_M = 25;
 
+    /** In place of a class of road in {@link #withKinds}: the segment is a ferry. */
+    public static final byte FERRY = -2;
+
     private final double[] lat, lon, meters, seconds;
     /** Per segment (by its first point), or null: see {@link #kindAt} and {@link #roadAt}. Never changed once set. */
     private final byte[] kinds;
     private final String[] roads;
+    /** Per point: expected seconds aboard ferries from there on; null = no ferry on the route. */
+    private final double[] ferryLeft;
     /** In route order; the last one is always ARRIVE at the last point. */
     public final List<Maneuver> maneuvers;
     public final double totalMeters, totalSeconds;
@@ -81,6 +86,9 @@ public final class Route {
             seconds[i] = timed ? Math.max(seconds[i - 1], secondsOrNull[i] - secondsOrNull[0]) : meters[i] / DEFAULT_MPS;
         }
         totalSeconds = seconds[n - 1];
+        double[] ferry = new double[n];
+        for (int i = n - 2; i >= 0; i--) ferry[i] = ferry[i + 1] + (ferryAt(i) ? seconds[i + 1] - seconds[i] : 0);
+        ferryLeft = ferry[0] > 0 ? ferry : null;
         List<Maneuver> ms = new ArrayList<>();
         if (maneuvers != null) for (Maneuver m : maneuvers) {
             if (m != null && m.index >= 0 && m.index < n && m.type != Maneuver.NONE && (m.type != Maneuver.ARRIVE || m.index == n - 1))
@@ -115,7 +123,17 @@ public final class Route {
     }
 
     /** The class of road segment i runs on: a {@link Names} class constant, or {@link Names#ANY} when not known. */
-    public int kindAt(int segment) { return kinds == null || segment < 0 || segment >= kinds.length ? Names.ANY : kinds[segment]; }
+    public int kindAt(int segment) { return kinds == null || segment < 0 || segment >= kinds.length || ferryAt(segment) ? Names.ANY : kinds[segment]; }
+
+    /** Is segment i a ferry? False when not known. */
+    public boolean ferryAt(int segment) { return kinds != null && segment >= 0 && segment < kinds.length && kinds[segment] == FERRY; }
+
+    /** Expected seconds aboard ferries from this distance along the route to its end. */
+    public double ferrySecondsFrom(double alongM) {
+        if (ferryLeft == null) return 0;
+        int i = segmentAt(alongM);
+        return ferryLeft[i + 1] + (ferryAt(i) ? Math.max(0, seconds[i + 1] - secondsAtMeters(alongM)) : 0);
+    }
 
     /** The name of the road segment i runs on; null when not known. */
     public String roadAt(int segment) { return roads == null || segment < 0 || segment >= roads.length ? null : roads[segment]; }

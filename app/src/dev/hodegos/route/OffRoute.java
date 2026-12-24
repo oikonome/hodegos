@@ -20,6 +20,7 @@ import dev.hodegos.geo.Geo;
  * {@link #recheck} says that one should be asked for quietly every {@link #UTURN_RECHECK_MS}, to be used in
  * place of this one (the way ahead may have become the better one). A rider who has turned off onto another
  * road, beside a later part of the route, is judged as on any route.
+ * Aboard a ferry ({@link #FERRY_ABOARD_M}) nothing is decided until the route is on a road again.
  *
  * All times are fix times. One instance per navigation, one thread. Plain Java.
  */
@@ -28,7 +29,7 @@ public final class OffRoute {
     public static final double OFF_MIN_M = 35, OFF_ACCURACY_FACTOR = 2;
     /** This many off-route fixes in a row (while moving) ask for a reroute. */
     public static final int OFF_FIXES = 4;
-    /** Slower than this is standing: position noise, no reroute. */
+    /** Slower than this is standing, unless the places show that the rider walks ({@link OnFoot}): position noise, no reroute. */
     public static final double MOVING_MPS = 2;
     /** Riding the wrong way = bearing at least this far from the route's, for this long. */
     public static final double WRONG_WAY_DEG = 135;
@@ -55,6 +56,14 @@ public final class OffRoute {
     public static final double UTURN_TURNED_DEG = 45;
     /** Past that first point and off the line: the rider has turned round once the distance to it has shrunk by this much (and rides on again once it has grown by as much). */
     public static final double UTURN_RETURN_M = 15;
+
+    /** Aboard = this far along a ferry of the route (one who does not board and rides off along the shore gets a new route) ... */
+    public static final double FERRY_ABOARD_M = 200;
+    /** ... until a road is reached, or this far from the ferry's line: then it is another ferry. */
+    public static final double FERRY_OFF_M = 2000;
+    /** ... or the speed rises by this much within the last ASHORE_FIXES fixes and stays there for three: no ferry does that, the rider is ashore and rides. */
+    public static final double ASHORE_FASTER_MPS = 5;
+    private static final int ASHORE_FIXES = 12;
 
     /** Tells riding away from a point from coming back to it, by the distance at each fix, with {@link #UTURN_RETURN_M} of slack against noise. */
     static final class Away {
@@ -88,6 +97,13 @@ public final class OffRoute {
     private boolean uturnPending, recheck;
     private double startBearing = Double.NaN;
     private Away away = new Away();
+    private final OnFoot onFoot = new OnFoot(true);
+    /** The current route (null = not known); how far the rider has come along its ferry, and where he was on it. */
+    private Route route;
+    private double ferryM, ferryAt = Double.NaN;
+    /** The speeds of the last fixes aboard, round the array. */
+    private final double[] aboardMps = new double[ASHORE_FIXES];
+    private int aboardFixes;
 
     /** A fix and where it matched. True = start a reroute now (then call {@link #rerouteStarted}). */
     public boolean update(Fix f, RouteMatcher.Match m) {
@@ -100,10 +116,11 @@ public final class OffRoute {
         prevLat = f.lat;
         prevLon = f.lon;
         prevTime = now;
+        boolean walking = onFoot.update(f, speed);
 
         if (f.hasAccuracy() && f.accuracyM > BAD_ACCURACY_M) return false;      // too vague to judge: hold everything
         recheck = false;
-        boolean moving = speed >= MOVING_MPS;
+        boolean moving = walking || speed >= MOVING_MPS;
         double limit = Math.max(OFF_MIN_M, f.hasAccuracy() ? OFF_ACCURACY_FACTOR * f.accuracyM : 0);
         boolean off = m.offM > limit;
         if (!started) {
@@ -149,6 +166,25 @@ public final class OffRoute {
             // else: off the line beside a later part of it (turned onto another road): judged as usual
         }
 
+        // aboard a ferry: it does not sail along the line on the map, and there is no other way to look for
+        boolean onFerry = route != null && route.ferryAt(m.segment);
+        if (onFerry) {
+            if (!Double.isNaN(ferryAt)) ferryM += Math.max(0, Math.min(m.alongM - ferryAt, sincePrev / 1000.0 * RouteMatcher.AHEAD_PER_SECOND_M));
+            ferryAt = m.alongM;
+            if (sincePrev > GAP_MS) aboardFixes = 0;       // no fixes on the car deck: what was before says nothing
+            aboardMps[aboardFixes++ % ASHORE_FIXES] = speed;
+            if (ridesOff()) ferryM = 0;
+        } else {
+            ferryAt = Double.NaN;
+            aboardFixes = 0;
+            if (!off) ferryM = 0;
+        }
+        if (onFerry && ferryM >= FERRY_ABOARD_M && m.offM <= FERRY_OFF_M) {
+            offCount = 0;
+            wrongSince = -1;
+            return false;
+        }
+
         // still on the way to the route's first road: not "left the route" yet
         boolean approaching = !Double.isNaN(nearest) && graceMs - nearestAtMs <= APPROACH_MS;
         boolean grace = !reached && (graceMs < START_GRACE_MS || approaching) && m.offM < startOff + START_GRACE_EXTRA_M;
@@ -161,6 +197,19 @@ public final class OffRoute {
 
         boolean want = offCount >= OFF_FIXES || wrongSince >= 0 && now - wrongSince >= WRONG_WAY_MS;
         return want && now >= notBefore;
+    }
+
+    /** Aboard: have the last three fixes been faster than two shortly before (one may be a wrong 0) by {@link #ASHORE_FASTER_MPS}? */
+    private boolean ridesOff() {
+        double least = Double.MAX_VALUE, second = least, now = Double.MAX_VALUE;
+        for (int i = Math.max(0, aboardFixes - ASHORE_FIXES); i < aboardFixes; i++) {
+            double v = aboardMps[i % ASHORE_FIXES];
+            if (i < aboardFixes - 3) {
+                second = Math.min(second, Math.max(least, v));
+                least = Math.min(least, v);
+            } else now = Math.min(now, v);
+        }
+        return aboardFixes > 4 && now >= second + ASHORE_FASTER_MPS;
     }
 
     /** A reroute was started at this fix time. */
@@ -189,12 +238,18 @@ public final class OffRoute {
     public void newRoute(Route route) {
         newRoute(route.startsWithUturn());
         startBearing = route.startBearing();
+        this.route = route;
+        // the same crossing goes on when the new route begins aboard
+        if (!route.ferryAt(0)) ferryM = 0;
     }
 
     /** As {@link #newRoute(Route)} when only this much is known of the route. */
     public void newRoute(boolean beginsWithUturn) {
         startBearing = Double.NaN;
         away = new Away();
+        route = null;
+        ferryAt = Double.NaN;
+        aboardFixes = 0;
         reached = started = false;
         offCount = 0;
         wrongSince = -1;

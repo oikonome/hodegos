@@ -32,7 +32,7 @@ public final class MapDownloadService extends Service {
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Runnable changed = () -> main.post(this::update);
-    private boolean foreground;
+    private boolean foreground, timedOut;
     private String shown = "";
 
     @Override public IBinder onBind(Intent i) { return null; }
@@ -75,6 +75,7 @@ public final class MapDownloadService extends Service {
         String why = "Android ended today's download time. Tap Resume later.";
         // said here: this service is gone before the worker has stopped
         if (MapDownloader.status(this).active()) stoppedNotice(why);
+        timedOut = true;
         MapDownloader.systemStop(why);
         try {
             if (foreground) { stopForeground(STOP_FOREGROUND_REMOVE); foreground = false; }
@@ -107,6 +108,7 @@ public final class MapDownloadService extends Service {
             stopSelf();
             return;
         }
+        if (timedOut) return;       // queued before onTimeout: it would take the "stopped" notice away and go to the foreground again
         boolean waiting = s.state == MapDownloader.WAITING;
         int pct = Downloads.percent(s.bytesDone, s.bytesTotal);
         String text = waiting ? s.message : s.progress();

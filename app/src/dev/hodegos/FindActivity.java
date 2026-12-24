@@ -3,8 +3,11 @@ package dev.hodegos;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.BroadcastReceiver;
+import android.content.ComponentName;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
@@ -329,7 +332,18 @@ public class FindActivity extends Activity implements DashService.Listener {
         ParkedSpot.Spot s = ParkedSpot.get(this);
         if (s == null) return;
         String at = String.format(Locale.US, "%.6f,%.6f", s.lat, s.lon);
-        view("geo:" + at + "?q=" + at + "(" + Uri.encode("Parked scooter") + ")", "No maps app found on this phone.");
+        Intent i = new Intent(Intent.ACTION_VIEW, Uri.parse("geo:" + at + "?q=" + at + "(" + Uri.encode("Parked scooter") + ")"));
+        try {
+            // Hodegos opens geo: addresses too, and would keep the spot under Recent
+            boolean other = false;
+            for (ResolveInfo r : getPackageManager().queryIntentActivities(i, PackageManager.MATCH_DEFAULT_ONLY)) other |= !getPackageName().equals(r.activityInfo.packageName);
+            if (other) {
+                startActivity(Intent.createChooser(i, null)
+                        .putExtra(Intent.EXTRA_EXCLUDE_COMPONENTS, new ComponentName[] {new ComponentName(this, NavigateEntryActivity.class)}));
+                return;
+            }
+        } catch (RuntimeException ignored) {}
+        say("No maps app found on this phone.");
     }
 
     private void setHere() {
@@ -342,6 +356,7 @@ public class FindActivity extends Activity implements DashService.Listener {
             if (map != null) map.fit();
             Ui.show(recenter, false);
             update();
+            place.say(headline.getText().toString());
         };
         if (!ParkedSpot.saved(this)) { set.run(); return; }
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Set parked spot to here?")
@@ -352,6 +367,6 @@ public class FindActivity extends Activity implements DashService.Listener {
     private void forget() {
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Forget the parked spot?")
                 .setMessage("The saved spot is deleted.")
-                .setPositiveButton("Forget", (d, w) -> { ParkedSpot.forget(this); update(); }).setNegativeButton("Cancel", null).show();
+                .setPositiveButton("Forget", (d, w) -> { ParkedSpot.forget(this); update(); place.say(headline.getText().toString()); }).setNegativeButton("Cancel", null).show();
     }
 }

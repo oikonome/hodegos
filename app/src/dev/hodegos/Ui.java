@@ -351,7 +351,7 @@ final class Ui {
         LinearLayout l = row(c);
         l.setPadding(dp(c, 10), dp(c, 5), dp(c, 14), dp(c, 5));
         ImageView i = icon(c, iconRes, 20, color);
-        TextView t = new FitText(c, T_SMALL);
+        TextView t = new FitText(c, T_SMALL, 8);     // "Notification access allowed" at 200 %
         t.setText(text);
         t.setTextColor(color);
         t.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));

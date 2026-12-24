@@ -323,6 +323,15 @@ public final class Downloads {
         return why.isEmpty() ? "Download paused." : why;
     }
 
+    /**
+     * Offline maps, for a screen reader: why the download waits or stopped, "" while it runs or there is none. A
+     * wait for Wi-Fi is over once "Wi-Fi only" is off: the download just has not looked again yet.
+     */
+    public static String stuckNote(boolean waiting, boolean stopped, String message, boolean wifiOnly) {
+        if (waiting && !wifiOnly && MSG_WIFI.equals(message)) return "";
+        return waiting || stopped ? setupNote(waiting, stopped, message) : "";
+    }
+
     /** The last step of setup: what is missing for directions, "" with a map on the phone. */
     public static String setupMissing(int installed, int pending) {
         return installed > 0 ? "" : pending > 0 ? "Offline map not downloaded yet: no directions." : "No offline maps yet: no directions.";

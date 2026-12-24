@@ -343,8 +343,7 @@ public final class NavSession {
             }
             if (!nearer) return true;
         }
-        boolean standing = f.hasSpeed() && f.speedMps < OffRoute.MOVING_MPS;
-        return standing && left < DEST_STOPPED_ROUTE_M && d < destGapM;
+        return guide.standing() && left < DEST_STOPPED_ROUTE_M && d < destGapM;
     }
 
     /** What the dash gets for the guide's state: "Rerouting" in place of a U-turn that is not said at this speed. Call with the lock held. */

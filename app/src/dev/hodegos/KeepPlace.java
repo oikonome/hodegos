@@ -17,7 +17,7 @@ import java.util.List;
  * The control the user was at is removed with the others, and TalkBack would start again at the top of the
  * screen; here the new control in its place ({@link SamePlace}) gets the focus. The control is also remembered
  * while a dialog or another screen is in front, because a change made there is drawn before this screen is back.
- * Without a screen reader or a keyboard this does nothing.
+ * Without a screen reader or a keyboard this does nothing. {@link #say} is for a result whose line is built with the page.
  */
 final class KeepPlace {
     /** After a dialog closed TalkBack chooses a place of its own first; ours comes after that. */
@@ -27,6 +27,8 @@ final class KeepPlace {
     /** The control a screen reader was at last, or was just sent to. */
     private View at;
     private boolean running;
+    /** Waits to be spoken, or null. */
+    private String words;
 
     /** root = the whole screen, app bar included. */
     KeepPlace(ViewGroup root) {
@@ -81,18 +83,35 @@ final class KeepPlace {
     @android.annotation.SuppressLint("AccessibilityFocus")
     private void go(View v) {
         at = v;
-        Runnable focus = () -> {
+        boolean away = !root.hasWindowFocus();
+        later(() -> {
+            // what TalkBack chose by itself meanwhile must not count as the user's move
+            if (away && v.isShown()) at = v;
             if (at != v || !v.isShown()) return;        // the user is elsewhere by now, or it was built anew again
             v.requestRectangleOnScreen(new Rect(0, 0, v.getWidth(), v.getHeight()), true);
             v.performAccessibilityAction(AccessibilityNodeInfo.ACTION_ACCESSIBILITY_FOCUS, null);
-        };
-        if (root.hasWindowFocus()) { root.post(focus); return; }
+        });
+    }
+
+    /**
+     * Speak a result, after the focus has moved. A live region that is built with its text in it stays silent.
+     * Of several that wait for this screen to be in front again, only the last.
+     */
+    void say(String s) {
+        if (s.isEmpty() || !reader()) return;
+        boolean waits = words != null;
+        words = s;
+        if (!waits) later(() -> { String w = words; words = null; root.announceForAccessibility(w); });
+    }
+
+    /** Next, or once the dialog or screen in front is gone. */
+    private void later(Runnable r) {
+        if (root.hasWindowFocus()) { root.post(r); return; }
         root.getViewTreeObserver().addOnWindowFocusChangeListener(new ViewTreeObserver.OnWindowFocusChangeListener() {
             @Override public void onWindowFocusChanged(boolean has) {
                 if (!has) return;
                 root.getViewTreeObserver().removeOnWindowFocusChangeListener(this);
-                // what TalkBack chooses by itself meanwhile must not count as the user's move
-                root.postDelayed(() -> { if (v.isShown()) at = v; focus.run(); }, AFTER_DIALOG_MS);
+                root.postDelayed(r, AFTER_DIALOG_MS);
             }
         });
     }

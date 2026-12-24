@@ -278,9 +278,7 @@ public class DashScreensActivity extends Activity implements DashService.Listene
 
         sendBar.removeAllViews();
         result = Ui.text(this, Ui.T_SMALL, Ui.DIM, false);
-        result.setMaxLines(3);
         result.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);     // "Done. The dash has your new clock."
-        result.setEllipsize(android.text.TextUtils.TruncateAt.END);
         sendBar.addView(result, Ui.block(this, 0));
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setMax(100);
@@ -290,7 +288,7 @@ public class DashScreensActivity extends Activity implements DashService.Listene
         sendBar.addView(progress, Ui.block(this, 4));
         sendBtn = Ui.primary(this, "Send to dash", v -> send());
         sendBar.addView(Ui.oneLine(sendBtn), Ui.block(this, 6));
-        unqueueBtn = Ui.quiet(this, "Cancel sending", v -> { Faces.cancelPending(this, tab); say("", Ui.DIM); });
+        unqueueBtn = Ui.quiet(this, "Cancel sending", v -> { Faces.cancelPending(this, tab); sayState(); });
         content.addView(unqueueBtn, Ui.block(this, 14));
         removeBtn = Ui.quiet(this, "Remove from dash", v -> remove());
         content.addView(removeBtn, Ui.block(this, 6));
@@ -472,7 +470,7 @@ public class DashScreensActivity extends Activity implements DashService.Listene
         cell.addView(r, Ui.square(this, 84));
         TextView t = Ui.text(this, label, 14, selected ? Ui.TEXT : Ui.DIM, selected);
         t.setGravity(Gravity.CENTER);
-        t.setMaxLines(2);
+        t.setMaxLines(4);
         t.setEllipsize(android.text.TextUtils.TruncateAt.END);
         cell.addView(t, new LinearLayout.LayoutParams(Ui.dp(this, 92), LinearLayout.LayoutParams.WRAP_CONTENT));
         if (tag != null) {
@@ -590,6 +588,12 @@ public class DashScreensActivity extends Activity implements DashService.Listene
         refreshState();
     }
 
+    /** The answer is the line under the preview, far from the button: a screen reader says it. */
+    private void sayState() {
+        say("", Ui.DIM);
+        place.say(stateLine.getText().toString());
+    }
+
     // ---------------------------------------------------------------- actions
 
     /** failed = what a failure is called when this screen is gone by then: "Not sent: ". */
@@ -632,7 +636,7 @@ public class DashScreensActivity extends Activity implements DashService.Listene
             if (queuedThis && !always) Faces.cancelPending(this, tab);
             else if (isPhotoTab()) Faces.queuePhoto(this, Faces.selectedPhoto(this));
             else Faces.queue(this, sel);
-            say("", Ui.DIM);
+            sayState();
             return;
         }
         if (!isPhotoTab() && sel.hasPhoto() && !photoThere(sel.photo)) {

@@ -555,9 +555,14 @@ public final class SelfTest {
         trip("10:42 AM ETA \u00B7 12 min \u00B7 4.5 mi", "10:42 AM", "12 min", "4.5 mi");
         trip("4.5\u00A0mi \u00B7 12\u00A0min \u00B7 ETA 22:05", "22:05", "12 min", "4.5 mi");
         trip("1 hr 5 min \u00B7 62 km \u00B7 17:30", "17:30", "1 hr 5 min", "62 km");
-        check(!dev.hodegos.proto.Policy.rest(60_000, false, false) && dev.hodegos.proto.Policy.rest(180_000, false, false)
-                        && !dev.hodegos.proto.Policy.rest(600_000, true, false) && !dev.hodegos.proto.Policy.rest(600_000, false, true),
+        long usual = dev.hodegos.proto.Policy.restAfterMs(false), btOff = dev.hodegos.proto.Policy.restAfterMs(true);
+        check(!dev.hodegos.proto.Policy.rest(60_000, usual, false, false) && dev.hodegos.proto.Policy.rest(180_000, usual, false, false)
+                        && !dev.hodegos.proto.Policy.rest(600_000, usual, true, false) && !dev.hodegos.proto.Policy.rest(600_000, usual, false, true),
                 "the dash service stops after 3 minutes without the dash, not while a screen is visible or something needs it");
+        check(!dev.hodegos.proto.Policy.rest(180_000, btOff, false, false) && !dev.hodegos.proto.Policy.rest(1_799_999, btOff, false, false)
+                        && dev.hodegos.proto.Policy.rest(1_800_000, btOff, false, false)
+                        && dev.hodegos.proto.Policy.tickAlarmMs(false, 5000, false, 300_000, btOff - 200_000) == 1_600_000,
+                "... after 30 minutes when Bluetooth went off with the dash connected (it may come back with the key still on), with the alarm at that moment");
         trip("Arrive 8:59 AM", "8:59 AM", null, null);          // what Maps shows before the ride starts
         check("Old Mill Road".equals(NavText.startRoad("Head toward Old Mill Road")) && "Juniper Lane".equals(NavText.startRoad("Head north on Juniper Lane"))
                         && "Rerouting...".equals(NavText.startRoad("Rerouting...")) && "Head north".equals(NavText.startRoad("Head north")),

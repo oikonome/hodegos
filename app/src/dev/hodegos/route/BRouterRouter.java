@@ -82,6 +82,8 @@ public class BRouterRouter implements Router {
     public static final double FORK_MAX_DEG = 45;
     /** ... but a way that turns off this much more than the way taken bends leaves a road that simply goes on: no fork. */
     public static final double FORK_ASIDE_DEG = 25;
+    /** A road is left for another one where that one bends at least this much more than a road that goes on. */
+    public static final double ASIDE_STRAIGHTER_DEG = 4;
     /** No word about a fork this close to a manoeuvre the engine gave. */
     private static final double FORK_CLEAR_M = 50;
     /** A "U-turn" of the engine this close before a roundabout, where the road itself bends less than this, is the ride round the roundabout. */
@@ -681,7 +683,7 @@ public class BRouterRouter implements Router {
                 double d = dev.hodegos.geo.Geo.distance(lat[i - 1], lon[i - 1], lat[i], lon[i]);
                 along[i] = along[i - 1] + d;
                 String way = HodegosTrackAccess.wayAt(track, i);
-                kinds[i - 1] = (byte) Names.kindOf(tagValue(way, "highway"));
+                kinds[i - 1] = hasTag(way, "route=ferry") ? Route.FERRY : (byte) Names.kindOf(tagValue(way, "highway"));
                 double kmh = unpavedKmh(way);
                 sec[i] = sec[i - 1] + (kmh > 0 ? d * 3.6 / kmh : Math.max(0, t - before0));
             }
@@ -689,6 +691,8 @@ public class BRouterRouter implements Router {
         }
         List<Maneuver> all = new ArrayList<>();
         int hints = HodegosTrackAccess.hintCount(track);
+        Set<Integer> hinted = new java.util.HashSet<>();
+        for (int i = 0; i < hints; i++) hinted.add(HodegosTrackAccess.indexInTrack(track, i));
         for (int i = 0; i < hints; i++) {
             int exit = HodegosTrackAccess.roundaboutExit(track, i);
             boolean counted = true;
@@ -707,7 +711,13 @@ public class BRouterRouter implements Router {
                     counted = false;
                 }
             }
-            if (type != Maneuver.ROUNDABOUT) { all.add(new Maneuver(at, type)); continue; }
+            if (type != Maneuver.ROUNDABOUT) {
+                // what the engine added up, turn by turn (a ring ahead keeps its word)
+                List<Maneuver> each = at > 0 && addsUp(type) && ringAhead(track, along, at) < 0 ? CloseTurns.at(type, pointsFrom(track, along, at)) : null;
+                if (each == null || type != Maneuver.UTURN && hinted.contains(each.get(1).index)) all.add(new Maneuver(at, type));
+                else for (Maneuver m : each) if (m.index == at || !hinted.contains(m.index)) all.add(m);
+                continue;
+            }
             // the hint is at the entry; the roundabout lasts while the way ridden is one
             int out = at;
             while (out + 1 < n && HodegosTrackAccess.onRoundabout(track, out + 1)) out++;
@@ -732,17 +742,18 @@ public class BRouterRouter implements Router {
             }
             if (!drop) ms.add(m);
         }
-        // the engine passes a fork of a motorway without a word when the way taken bends only a little
+        // the engine passes a fork of a motorway, or a ramp, without a word when the way taken bends only a little
         List<Maneuver> forks = new ArrayList<>();
         List<String> tags = new ArrayList<>();
         List<Float> turns = new ArrayList<>();
         for (int i = 1; i < n - 1; i++) {
             String before = HodegosTrackAccess.wayAt(track, i);
-            if (!isFast(before)) continue;
+            if (!isMain(before)) continue;
             tags.clear();
             turns.clear();
             HodegosTrackAccess.waysFrom(track, i, tags, turns);
             int type = fork(before, tags, turns);
+            if (type == Maneuver.NONE) type = aside(before, tags, turns);
             if (type == Maneuver.NONE) continue;
             boolean said = false;
             for (Maneuver m : ms) said |= Math.abs(along[m.index] - along[i]) <= FORK_CLEAR_M || i > m.index && along[i] - along[m.throughIndex] <= FORK_CLEAR_M;
@@ -780,7 +791,47 @@ public class BRouterRouter implements Router {
         return left && right ? Maneuver.STRAIGHT : left ? Maneuver.KEEP_RIGHT : right ? Maneuver.KEEP_LEFT : Maneuver.NONE;
     }
 
+    /**
+     * The instruction where a motorway, trunk or primary road is left by a ramp or a road of another class at a small
+     * angle while another road goes on straighter; NONE elsewhere. The arguments are those of {@link #fork}.
+     */
+    public static int aside(String before, List<String> tags, List<Float> turns) {
+        if (tags.size() < 2 || !isMain(before) || hasTag(before, "junction=roundabout") || hasTag(tags.get(0), "junction=roundabout")) return Maneuver.NONE;
+        String road = tagValue(tags.get(0), "highway");
+        double turn = turns.get(0);
+        if (road.isEmpty() || road.equals(tagValue(before, "highway")) || Math.abs(turn) > FORK_MAX_DEG) return Maneuver.NONE;
+        for (int i = 1; i < tags.size(); i++) {
+            String other = tagValue(tags.get(i), "highway");
+            if (Names.kindOf(other) > Names.STREET || Names.kindOf(other) == Names.ANY || Math.abs(turn) - Math.abs(turns.get(i)) < ASIDE_STRAIGHTER_DEG) continue;
+            boolean left = turn < turns.get(i);
+            if (isFast(before) && road.endsWith("_link")) return left ? Maneuver.EXIT_LEFT : Maneuver.EXIT_RIGHT;
+            return left ? Maneuver.KEEP_LEFT : Maneuver.KEEP_RIGHT;
+        }
+        return Maneuver.NONE;
+    }
+
+    private static boolean isMain(String tags) { return isFast(tags) || hasTag(tags, "highway=primary"); }
+
     private static boolean canFork(String tags) { return isFast(tags) && !hasTag(tags, "junction=roundabout"); }
+
+    /** The types under which the engine hides two turns ({@link CloseTurns}). */
+    private static boolean addsUp(int type) {
+        return type == Maneuver.UTURN || type == Maneuver.STRAIGHT || type == Maneuver.KEEP_LEFT || type == Maneuver.KEEP_RIGHT
+                || type == Maneuver.SLIGHT_LEFT || type == Maneuver.SLIGHT_RIGHT;
+    }
+
+    /** The route's points from "at" on, as far as {@link CloseTurns} looks. */
+    private static List<CloseTurns.Point> pointsFrom(OsmTrack track, double[] along, int at) {
+        List<CloseTurns.Point> out = new ArrayList<>();
+        for (int i = Math.max(1, at); i < along.length - 1 && along[i] - along[at] <= 2 * CloseTurns.SAME_SIDE_M; i++) {
+            List<String> tags = new ArrayList<>();
+            List<Float> turns = new ArrayList<>();
+            HodegosTrackAccess.waysFrom(track, i, tags, turns);
+            out.add(new CloseTurns.Point(i, along[i], HodegosTrackAccess.turnAt(track, i), HodegosTrackAccess.wayAt(track, i), HodegosTrackAccess.wayAt(track, i + 1),
+                    HodegosTrackAccess.isJunction(track, i), turns.isEmpty() ? turns : turns.subList(1, turns.size())));
+        }
+        return out;
+    }
 
     /** The point within {@link #RING_UTURN_M} from point "at" on where the route comes onto a roundabout; -1 when there is none. */
     private static int ringAhead(OsmTrack track, double[] along, int at) {

@@ -39,11 +39,14 @@ public final class Maneuver {
      * 0 = straight on, 90 = to the right, -90 = to the left, 180 = back. NaN = unknown. The direction is
      * given as ridden round the ring: turning back in right-hand traffic is
      * -150 (nearly all the way round, anticlockwise), never a value that reads as an early exit on the right.
+     * A U-turn: the side it goes to, -90 = left, 90 = right, NaN = the side of the oncoming traffic.
      */
     public final float exitTurn;
 
     /** The exit number is packed with the exit's direction above this, see {@link #exitCode()}. */
     private static final int CODE_BASE = 1000, TURN_STEP = 15;
+    /** The exit code that says only "clockwise": one step past the last direction, so it reads as exit 0, direction unknown. */
+    private static final int CLOCKWISE_ONLY = -(1 + 360 / TURN_STEP) * CODE_BASE;
 
     public Maneuver(int index, int type) { this(index, type, 0, false, null, null); }
 
@@ -63,8 +66,11 @@ public final class Maneuver {
         this.roadBefore = roadBefore;
         this.roadAfter = roadAfter;
         this.throughIndex = type == ROUNDABOUT && throughIndex > index ? throughIndex : index;
-        this.exitTurn = type == ROUNDABOUT && !Float.isNaN(exitTurn) && !Float.isInfinite(exitTurn) ? normalize(exitTurn) : Float.NaN;
+        this.exitTurn = (type == ROUNDABOUT || type == UTURN) && !Float.isNaN(exitTurn) && !Float.isInfinite(exitTurn) ? normalize(exitTurn) : Float.NaN;
     }
+
+    /** A U-turn to this side, whatever side traffic drives on. */
+    public static Maneuver uturn(int index, boolean right) { return new Maneuver(index, UTURN, 0, false, null, null, index, right ? 90 : -90); }
 
     /** The same manoeuvre with road names filled in. */
     public Maneuver named(String before, String after) { return new Maneuver(index, type, roundaboutExit, leftHand, before, after, throughIndex, exitTurn); }
@@ -86,10 +92,11 @@ public final class Maneuver {
      * roundabout really lies without another field on the way to the dash: sign = clockwise roundabout;
      * magnitude below 1000 = just the exit number (direction unknown); else 1000 x (1 + direction in steps of
      * 15 degrees clockwise from straight on, 0 to 23) + exit number. Read back with {@link #exitNumber} and
-     * {@link #exitTurn(int)}.
+     * {@link #exitTurn(int)}. Neither number nor direction known on a clockwise roundabout: {@link #CLOCKWISE_ONLY}.
      */
     public static int exitCode(int exit, boolean leftHand, float exitTurn) {
         int n = Math.min(CODE_BASE - 1, Math.max(0, exit));
+        if (n == 0 && leftHand && (Float.isNaN(exitTurn) || Float.isInfinite(exitTurn))) return CLOCKWISE_ONLY;
         if (!Float.isNaN(exitTurn) && !Float.isInfinite(exitTurn)) {
             int slot = Math.floorMod(Math.round(normalize(exitTurn) / TURN_STEP), 360 / TURN_STEP);
             n += CODE_BASE * (1 + slot);

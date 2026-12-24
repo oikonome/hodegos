@@ -85,7 +85,7 @@ public final class ArrowArt {
      *                       For a U-turn: negative = to the right (left-hand traffic)
      */
     public static Art of(int maneuver, int roundaboutExit) {
-        return of(maneuver, roundaboutExit < 0 ? -Maneuver.exitNumber(roundaboutExit) : Maneuver.exitNumber(roundaboutExit), Maneuver.exitTurn(roundaboutExit));
+        return of(maneuver, Maneuver.exitNumber(roundaboutExit), Maneuver.exitTurn(roundaboutExit), roundaboutExit < 0);
     }
 
     /**
@@ -96,7 +96,11 @@ public final class ArrowArt {
      *                   -90 = left; NaN = unknown (the exit is then placed by its number, as on a four-road roundabout)
      */
     public static Art of(int maneuver, int signedExit, float exitTurn) {
-        final int roundaboutExit = signedExit;
+        return of(maneuver, Math.abs(signedExit), exitTurn, signedExit < 0);
+    }
+
+    /** left: a clockwise roundabout, a U-turn to the right. */
+    private static Art of(int maneuver, int exit, float exitTurn, boolean left) {
         switch (maneuver) {
             case Maneuver.SLIGHT_RIGHT: return turn(45, 160, 70);
             case Maneuver.RIGHT: return turn(90, 150, 62);
@@ -108,8 +112,8 @@ public final class ArrowArt {
             case Maneuver.KEEP_LEFT: return mirror(fork(28, 28, 75));
             case Maneuver.EXIT_RIGHT: return fork(38, 0, 95);
             case Maneuver.EXIT_LEFT: return mirror(fork(38, 0, 95));
-            case Maneuver.UTURN: return roundaboutExit < 0 ? mirror(uturn()) : uturn();
-            case Maneuver.ROUNDABOUT: return roundaboutExit < 0 ? mirror(roundabout(-roundaboutExit, -exitTurn)) : roundabout(roundaboutExit, exitTurn);
+            case Maneuver.UTURN: return left ? mirror(uturn()) : uturn();
+            case Maneuver.ROUNDABOUT: return left ? mirror(roundabout(exit, -exitTurn)) : roundabout(exit, exitTurn);
             case Maneuver.ARRIVE: return flag();
             case Maneuver.WAITING: return dots();
             default: return straight();

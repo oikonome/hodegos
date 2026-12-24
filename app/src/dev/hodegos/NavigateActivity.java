@@ -33,6 +33,7 @@ import dev.hodegos.geo.Geo;
 import dev.hodegos.geo.Parking;
 import dev.hodegos.geo.Tiles;
 import dev.hodegos.nav.NavState;
+import dev.hodegos.proto.Policy;
 import dev.hodegos.route.BRouterRouter;
 import dev.hodegos.route.GeoUri;
 import dev.hodegos.route.NavSession;
@@ -105,6 +106,8 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         void madeFrom(double lat, double lon, long at) { fromLat = lat; fromLon = lon; fromAt = at; }
     }
     private static Plan plan;
+    /** When this screen was last left (elapsed-time clock). */
+    private static long leftAt;
     /** Tells a screen rebuilt after Android ended the app from one rebuilt while {@link #plan} lives on. */
     private static final String PROCESS = java.util.UUID.randomUUID().toString();
     private static volatile int previewGen;
@@ -134,6 +137,8 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
     private String arrowKey = "";
     private Route routeShown;
     private int searchGen;
+    /** How the last navigation ended, as this page says it. */
+    private int endShown = source.snapshot().ended;
     private List<Address> found = new ArrayList<>();
     private String searchMessage = "", searchPreset = "";
     private AlertDialog replaceDialog;
@@ -277,6 +282,7 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
     @Override
     protected void onStop() {
         started = false;
+        leftAt = SystemClock.elapsedRealtime();
         ui.removeCallbacks(tick);
         unlisten();
         if (locationSwitched != null) { unregisterReceiver(locationSwitched); locationSwitched = null; }
@@ -373,7 +379,7 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         }
         if (!Geo.valid(lat, lon)) {
             if (source.active()) ask("No place in what was shared.", null, null, null);
-            else note = "No place in what was shared.";
+            else { note = "No place in what was shared."; place.say(note); }
             return;
         }
         final double toLat = lat, toLon = lon;
@@ -465,10 +471,17 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         if (a != null) { a.startTapped = false; a.note = ""; }
     }
 
+    /** A new destination waits for Start here: a paused navigation does not go on by itself then. The way to the parked scooter is over at key on. Main thread. */
+    static boolean planning() {
+        NavigateActivity a = current;
+        return Policy.planHoldsResume(plan != null && !plan.parked, a != null && a.started, SystemClock.elapsedRealtime() - leftAt);
+    }
+
     /** "Resume" of a notification opened this screen and nothing was paused any more (the app had been ended since). */
     void pausedGone() {
         note = PAUSED_GONE;
         render();
+        place.say(note);
     }
     static final String PAUSED_GONE = "The paused navigation is gone.";
 
@@ -615,7 +628,15 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
                 + Perms.locationOn(this) + Perms.saverStopsGps(this) + source.snapshot().ended + source.paused() + note;
     }
 
-    private void render() { if (alive) place.keep(this::build); }
+    private void render() {
+        if (!alive) return;
+        place.keep(this::build);
+        int ended = source.snapshot().ended;
+        if (ended != endShown && ended > OsmNavSource.END_STOPPED) place.say(endText(ended));
+        endShown = ended;
+    }
+
+    private static String endText(int ended) { return ended == OsmNavSource.END_ARRIVED ? "You have arrived." : OsmNavSource.endText(ended); }
 
     private void build() {
         boolean typing = search != null && search.hasFocus();
@@ -754,7 +775,7 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
             try { ok = source.resume(this); } catch (RuntimeException e) { android.util.Log.w(DashService.TAG, "resume: " + e.getClass().getSimpleName()); }
             if (!ok) note = "Could not resume.";
             render();
-            if (ok) { map.fit(); Ui.show(recenter, false); }
+            if (ok) { map.fit(); Ui.show(recenter, false); } else place.say(note);
         })), Ui.share(this, false));
         row.addView(Ui.oneLine(Ui.danger(this, "Stop", v -> { source.stop(); source.clearEnded(); note = ""; render(); })), Ui.share(this, true));
         card.addView(row, Ui.block(this, 8));
@@ -766,8 +787,7 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         if (snap.paused) pausedCard(snap);
         if (snap.ended > OsmNavSource.END_STOPPED) {
             LinearLayout card = Ui.card(this);
-            String text = snap.ended == OsmNavSource.END_ARRIVED ? "You have arrived." : OsmNavSource.endText(snap.ended);
-            card.addView(Ui.text(this, text, Ui.T_BODY, snap.ended == OsmNavSource.END_ARRIVED ? Ui.OK : Ui.WARN, false));
+            card.addView(Ui.text(this, endText(snap.ended), Ui.T_BODY, snap.ended == OsmNavSource.END_ARRIVED ? Ui.OK : Ui.WARN, false));
             if (snap.ended == OsmNavSource.END_NO_DATA)
                 card.addView(Ui.secondary(this, MapsActivity.getLabel(this), v -> startActivity(snap.missingTiles.isEmpty() ? new Intent(this, MapsActivity.class)
                         : MapsActivity.intent(this, snap.missingTiles))), Ui.block(this, 8));
@@ -1013,6 +1033,8 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         }
         searchSay(failed ? "Search needs internet. Pick a favorite or long-press the map." : found.isEmpty() ? "Nothing found." : "", failed || found.isEmpty());
         showResults();
+        // the page may be another one by now: a favorite was picked, or navigation started
+        if (results != null && !found.isEmpty()) place.say(found.size() == 1 ? "1 place found." : found.size() + " places found.");
     }
 
     private void searchSay(String msg, boolean warn) {
@@ -1059,7 +1081,7 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle("Save as")
                 .setItems(names, (d, which) -> {
                     if (which < 2) { keepFavourite(names[which], p); return; }
-                    askName("Name this place", p.external ? "" : p.name, n -> keepFavourite(n, p));
+                    askName("Name this place", p.external ? "" : p.name, n -> { keepFavourite(n, p); return ""; });
                 }).setNegativeButton("Cancel", null).show();
     }
 
@@ -1080,6 +1102,7 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         else p.saveNote = places.favouritesFull(name) ? "Could not save: " + Places.MAX_FAVOURITES + " favorites is the limit. Delete one first."
                 : "Could not save: give it a name.";
         render();
+        place.say(p.saveNote);
     }
 
     /** Recent places and favorites. */
@@ -1094,7 +1117,8 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
                 }).setNegativeButton("Cancel", null).show();
     }
 
-    private interface Named { void name(String n); }
+    /** Takes the name and returns "", or says why not: the dialog stays open with that. */
+    private interface Named { String name(String n); }
 
     private void askName(String title, String preset, Named then) {
         EditText ed = new EditText(this);
@@ -1104,9 +1128,18 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
         LinearLayout box = Ui.column(this);
         box.setPadding(Ui.dp(this, 20), Ui.dp(this, 8), Ui.dp(this, 20), 0);
         box.addView(ed);
-        new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(title).setView(box)
-                .setPositiveButton("Save", (d, w) -> { String n = Places.cleanName(ed.getText().toString()); if (!n.isEmpty()) then.name(n); })
-                .setNegativeButton("Cancel", null).show();
+        TextView msg = Ui.text(this, Ui.T_SMALL, Ui.WARN, false);
+        msg.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        Ui.show(msg, false);
+        box.addView(msg);
+        AlertDialog d = new AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert).setTitle(title).setView(box)
+                .setPositiveButton("Save", null).setNegativeButton("Cancel", null).show();
+        d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String n = Places.cleanName(ed.getText().toString()), why = n.isEmpty() ? "Type a name." : then.name(n);
+            if (why.isEmpty()) { d.dismiss(); return; }
+            Ui.show(msg, true);
+            msg.setText(why);
+        });
     }
 
     private void editFavourite(Places.Place f) {
@@ -1114,8 +1147,11 @@ public class NavigateActivity extends Activity implements OsmNavSource.Listener,
                 .setItems(new String[] {"Rename", "Delete"}, (d, which) -> {
                     if (which == 0) askName("Rename", f.name, n -> {
                         reloadPlaces();
-                        if (places.renameFavourite(f.name, n)) savePlaces(); else note = "Another favorite has that name.";
+                        String why = places.renameRefused(f.name, n);
+                        if (!why.isEmpty()) return why;
+                        if (places.renameFavourite(f.name, n)) savePlaces();
                         render();
+                        return "";
                     });
                     else { reloadPlaces(); places.deleteFavourite(f.name); savePlaces(); render(); }
                 }).setNegativeButton("Cancel", null).show();

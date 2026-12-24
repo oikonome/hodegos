@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.hodegos" android:versionCode="36" android:versionName="0.36">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.hodegos" android:versionCode="37" android:versionName="0.37">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
@@ -37,11 +37,16 @@
     <uses-feature android:name="android.hardware.location.network" android:required="false" />
     <!-- Asking for notification access with Android's own dialog (NotifyAccess); without it the settings page is used. -->
     <uses-feature android:name="android.software.companion_device_setup" android:required="false" />
-    <!-- So Settings can list the apps with a launcher icon ("Choose apps") and Home can open Google Maps. -->
+    <!-- So Settings can list the apps with a launcher icon ("Choose apps") and Home can open Google Maps;
+         and so "Open in maps app" knows whether there is one. -->
     <queries>
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:scheme="geo" />
         </intent>
     </queries>
     <!-- No backup of any kind: allowBackup off, and rules that exclude everything for the systems that read rules instead.

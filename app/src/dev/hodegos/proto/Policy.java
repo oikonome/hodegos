@@ -112,15 +112,20 @@ public final class Policy {
 
     /** With no dash and no screen of the app visible, the dash service stays this long, then stops until key on. */
     public static final long REST_AFTER_MS = 3 * 60_000L;
+    /** The same when the link went because Bluetooth was switched off: the key may still be on, and only the running service hears Bluetooth come back. */
+    public static final long REST_BLUETOOTH_OFF_MS = 30 * 60_000L;
+
+    /** How long the service stays without the dash. lostToBluetoothOff: the last link ended with Bluetooth off, and it has not come on since. */
+    public static long restAfterMs(boolean lostToBluetoothOff) { return lostToBluetoothOff ? REST_BLUETOOTH_OFF_MS : REST_AFTER_MS; }
 
     /**
-     * Should the dash service stop now? Yes once the dash has been away for REST_AFTER_MS (idleMs: since it was
+     * Should the dash service stop now? Yes once the dash has been away for afterMs ({@link #restAfterMs}; idleMs: since it was
      * last connected or last gave a sign of life), unless a screen of the app is visible or something still
      * needs the service (busy: a pairing, a connect the user asked for, a navigation of the app's own that runs or can still go on by itself).
      * The dash's Bluetooth link coming up at key on starts the service again.
      */
-    public static boolean rest(long idleMs, boolean screenVisible, boolean busy) {
-        return !screenVisible && !busy && idleMs >= REST_AFTER_MS;
+    public static boolean rest(long idleMs, long afterMs, boolean screenVisible, boolean busy) {
+        return !screenVisible && !busy && idleMs >= afterMs;
     }
 
     /**
@@ -306,6 +311,17 @@ public final class Policy {
      */
     public static boolean autoResume(boolean paused, long pausedForMs, boolean screenVisible, boolean serviceLocation) {
         return paused && pausedForMs < AUTO_RESUME_MAX_MS && (screenVisible || serviceLocation);
+    }
+
+    /** A plan left on the Navigate screen without Start counts this long after the screen was last visible. */
+    public static final long PLAN_FRESH_MS = 10 * 60_000L;
+
+    /**
+     * Does a new destination planned on the Navigate screen keep a paused navigation from going on by itself? While
+     * that screen is visible, and for PLAN_FRESH_MS after (the phone went into a pocket); later the plan no longer counts.
+     */
+    public static boolean planHoldsResume(boolean plan, boolean screenVisible, long sinceVisibleMs) {
+        return plan && (screenVisible || sinceVisibleMs < PLAN_FRESH_MS);
     }
 
     /**
