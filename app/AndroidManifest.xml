@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.hodegos" android:versionCode="37" android:versionName="0.37">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="dev.hodegos" android:versionCode="38" android:versionName="0.38">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
     <uses-permission android:name="android.permission.BLUETOOTH_ADMIN" android:maxSdkVersion="30" />
@@ -20,6 +20,8 @@
          weather update an alarm started and while the parked spot is being saved; always with a time limit. Also
          while an offline navigation runs or a map download is copied into place. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- The phone was restarted with the key on: the dash service starts again (UpdateReceiver). -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <!-- Internet: the forecast request and the city search of Open-Meteo (weather), the offline maps the user
          downloads (from the store the app came from), and the phone's own place search; nothing else.
          Approximate location: weather by "Phone's location". Precise location: "Remember where I parked", offline
@@ -150,10 +152,12 @@
                 <action android:name="android.bluetooth.device.action.ACL_CONNECTED" />
             </intent-filter>
         </receiver>
-        <!-- A new version was installed, perhaps with the key on: Android ended the dash service for it, this starts it again. -->
+        <!-- A new version was installed or the phone was restarted, perhaps with the key on: Android ended the dash service
+             for it, this starts it again. Only the system can send either. -->
         <receiver android:name=".UpdateReceiver" android:exported="false">
             <intent-filter>
                 <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
             </intent-filter>
         </receiver>
         <!-- The inexact alarms behind the auto-connect and the weather timer (which stand still while the phone sleeps). The app's own alarm only. -->

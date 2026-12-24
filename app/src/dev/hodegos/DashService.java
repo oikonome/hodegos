@@ -73,7 +73,7 @@ import java.util.function.Consumer;
  * visible, or the parked spot may take it on "all the time"; {@link Policy#callStartForeground});
  * otherwise it only refreshes the notification, because Android 12 and later take the "location" type away from a service that calls startForeground with no screen
  * visible, in the middle of a ride. From a screen it is started plainly;
- * only a start from the background (the Bluetooth broadcast) uses startForegroundService, which obliges it
+ * only a start from the background (the Bluetooth broadcast, an update, a restart of the phone) uses startForegroundService, which obliges it
  * to show that notification: Android ends the app if it does not, whether the service then stops or stays.
  * A service that cannot go to the foreground stops, gives up its place at once so the next start makes a
  * new one, and Home shows why.
@@ -395,15 +395,16 @@ public final class DashService extends Service {
     }
 
     /**
-     * A new version of the app was installed ({@link UpdateReceiver}). Android ended the service for it and does not
-     * bring it back, and with the key on no new Bluetooth link would: start it again, as key on does. With no dash in
-     * reach it stops by itself after {@link Policy#REST_AFTER_MS}.
+     * A new version of the app was installed, or the phone was restarted ({@link UpdateReceiver}). Android ended the
+     * service for it and does not bring it back, and with the key on the dash's Bluetooth link may be up already, so
+     * that no new one would: start it again, as key on does. With no dash in reach it stops by itself after
+     * {@link Policy#REST_AFTER_MS}. why: for the activity log.
      */
-    static void appUpdated(Context c) {
+    static void startAgain(Context c, String why) {
         String addr = Config.lastDash(c);
         if (addr == null || !Config.flag(c, Config.SETUP_DONE) || Config.userQuit(c) || Config.userDisconnected(c) || !hasBtPermission(c)) return;
         if (!Boolean.TRUE.equals(bluetoothOn(c)) || savedDashUnpaired(c)) return;
-        logLine("app updated: starting again");
+        logLine(why + ": starting again");
         start(c);
     }
 

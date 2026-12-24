@@ -64,6 +64,11 @@ public final class OffRoute {
     /** ... or the speed rises by this much within the last ASHORE_FIXES fixes and stays there for three: no ferry does that, the rider is ashore and rides. */
     public static final double ASHORE_FASTER_MPS = 5;
     private static final int ASHORE_FIXES = 12;
+    /** ... or this many fixes in a row this fast so near the landing: a ferry comes in slowly there. For one who has no positions on the car deck, or pulls away gently. */
+    public static final double LANDING_M = 400, LANDING_MPS = 8;
+    private static final int LANDING_FIXES = 4;
+    /** No clear position for this long before the first one on the ferry's line: the rider boarded meanwhile. */
+    private static final long BOARDING_MS = 60_000;
 
     /** Tells riding away from a point from coming back to it, by the distance at each fix, with {@link #UTURN_RETURN_M} of slack against noise. */
     static final class Away {
@@ -103,7 +108,9 @@ public final class OffRoute {
     private double ferryM, ferryAt = Double.NaN;
     /** The speeds of the last fixes aboard, round the array. */
     private final double[] aboardMps = new double[ASHORE_FIXES];
-    private int aboardFixes;
+    private int aboardFixes, landingFixes;
+    /** When the last fix aboard was that counted, and on this route the last that counted at all (-1: none). */
+    private long aboardAt, clearAt = -1;
 
     /** A fix and where it matched. True = start a reroute now (then call {@link #rerouteStarted}). */
     public boolean update(Fix f, RouteMatcher.Match m) {
@@ -169,16 +176,22 @@ public final class OffRoute {
         // aboard a ferry: it does not sail along the line on the map, and there is no other way to look for
         boolean onFerry = route != null && route.ferryAt(m.segment);
         if (onFerry) {
-            if (!Double.isNaN(ferryAt)) ferryM += Math.max(0, Math.min(m.alongM - ferryAt, sincePrev / 1000.0 * RouteMatcher.AHEAD_PER_SECOND_M));
+            // from the last fix aboard that counted; after a while without any on boarding, from the ferry's start
+            if (!Double.isNaN(ferryAt)) ferryM += Math.max(0, Math.min(m.alongM - ferryAt, (now - aboardAt) / 1000.0 * RouteMatcher.AHEAD_PER_SECOND_M));
+            else if (clearAt >= 0 && now - clearAt > BOARDING_MS) ferryM += Math.max(0, m.alongM - boarding(m.segment));
             ferryAt = m.alongM;
-            if (sincePrev > GAP_MS) aboardFixes = 0;       // no fixes on the car deck: what was before says nothing
+            // no fixes on the car deck, or only vague ones: what was before says nothing
+            if (aboardFixes > 0 && now - aboardAt > GAP_MS) aboardFixes = landingFixes = 0;
+            aboardAt = now;
             aboardMps[aboardFixes++ % ASHORE_FIXES] = speed;
-            if (ridesOff()) ferryM = 0;
+            landingFixes = speed >= LANDING_MPS && toLanding(f, m.segment) <= LANDING_M ? landingFixes + 1 : 0;
+            if (landingFixes >= LANDING_FIXES || ridesOff()) ferryM = 0;
         } else {
             ferryAt = Double.NaN;
-            aboardFixes = 0;
+            aboardFixes = landingFixes = 0;
             if (!off) ferryM = 0;
         }
+        clearAt = now;
         if (onFerry && ferryM >= FERRY_ABOARD_M && m.offM <= FERRY_OFF_M) {
             offCount = 0;
             wrongSince = -1;
@@ -197,6 +210,20 @@ public final class OffRoute {
 
         boolean want = offCount >= OFF_FIXES || wrongSince >= 0 && now - wrongSince >= WRONG_WAY_MS;
         return want && now >= notBefore;
+    }
+
+    /** Metres along the route where the ferry of this segment begins. */
+    private double boarding(int segment) {
+        int start = segment;
+        while (route.ferryAt(start - 1)) start--;
+        return route.metersAt(start);
+    }
+
+    /** Metres from here to where the route's ferry of this segment lands. */
+    private double toLanding(Fix f, int segment) {
+        int end = segment + 1;
+        while (route.ferryAt(end)) end++;
+        return Geo.distance(f.lat, f.lon, route.lat(end), route.lon(end));
     }
 
     /** Aboard: have the last three fixes been faster than two shortly before (one may be a wrong 0) by {@link #ASHORE_FASTER_MPS}? */
@@ -249,7 +276,8 @@ public final class OffRoute {
         away = new Away();
         route = null;
         ferryAt = Double.NaN;
-        aboardFixes = 0;
+        aboardFixes = landingFixes = 0;
+        clearAt = -1;
         reached = started = false;
         offCount = 0;
         wrongSince = -1;
@@ -262,6 +290,7 @@ public final class OffRoute {
         long wait = FAIL_BACKOFF_MS[Math.min(failures, FAIL_BACKOFF_MS.length - 1)];
         failures++;
         notBefore = Math.max(notBefore, now + wait);
+        clearAt = -1;           // no fix was judged while it was computed: that is not a time without positions
     }
 
     /**
